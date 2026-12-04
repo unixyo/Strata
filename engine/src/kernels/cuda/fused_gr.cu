@@ -2204,24 +2204,26 @@ __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
                        d * (float) (int8_t) ((q >> 16) & 255u), d * (float) (int8_t) (q >> 24));
 }
 
-template <int T>
+template <int T, int RPW = Q8_RPW>
 __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+    static_assert(LR % (WARPS * RPW) == 0, "gr_down_q8_kernel RPW geometry");
+    constexpr int RG = LR / (WARPS * RPW);
     __shared__ __align__(16) float xs[T][Q8_KC];
     __shared__ float red[WARPS][T];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
-    const bool inj = rg == Q8_RG;
+    const bool inj = rg == RG;
     // S25: the inject rows are F32 in the GGUF with BF16-exact values, so by default they are read as the pack's BF16
     // (exact); a Q8_0 copy (STRATA_HC_Q8_INJECT=1) is the other option
     const bool inj_bf16 = inj && m.a[0].q8_inject == nullptr;
-    const int nrows = inj ? (((m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr) && warp < HC) ? 1 : 0) : Q8_RPW;
-    const int row0 = inj ? warp : (rg * WARPS + warp) * Q8_RPW;
+    const int nrows = inj ? (((m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr) && warp < HC) ? 1 : 0) : RPW;
+    const int row0 = inj ? warp : (rg * WARPS + warp) * RPW;
     const uint8_t* wb = inj ? m.a[0].q8_inject : m.a[0].q8_down;
     const int sub = lane & 7, bl = lane >> 3;       // lanes 8b..8b+7: one Q8_0 block, 4 values each
-    uint32_t q[Q8_RPW][Q8_SPB];
-    float dq[Q8_RPW][Q8_SPB];
+    uint32_t q[RPW][Q8_SPB];
+    float dq[RPW][Q8_SPB];
 #pragma unroll
-    for (int r = 0; r < Q8_RPW; ++r) {
+    for (int r = 0; r < RPW; ++r) {
         if (r >= nrows || inj_bf16) break;
         const uint8_t* row = wb + (size_t) (row0 + r) * (D / 32) * Q8B + (size_t) kc * (Q8_KC / 32) * Q8B;
 #pragma unroll
@@ -2262,8 +2264,46 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
         ssg[t * Q8_NKC + kc] = s;
     }
     if (nrows == 0) return;
+    if constexpr (RPW == 2 && T > 4) {
+#pragma unroll 1
+        for (int k0 = 0; k0 < T; k0 += 2) {
+            const bool two = k0 + 1 < T;
 #pragma unroll
-    for (int r = 0; r < Q8_RPW; ++r) {
+            for (int r = 0; r < RPW; ++r) {
+                if (r >= nrows) break;
+                float acc0 = 0.0f, acc1 = 0.0f;
+#pragma unroll
+                for (int s = 0; s < Q8_SPB; ++s) {
+                    const int v = 32 * (4 * s + bl) + 4 * sub;
+                    float4 w;
+                    if (inj_bf16) {
+                        const uint2 b = *reinterpret_cast<const uint2*>(m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
+                        w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
+                                        __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+                    } else {
+                        w = q8_four(q[r][s], dq[r][s]);
+                    }
+                    const float4 x0 = *reinterpret_cast<const float4*>(&xs[k0][v]);
+                    acc0 = fmaf(w.x, x0.x, acc0); acc0 = fmaf(w.y, x0.y, acc0);
+                    acc0 = fmaf(w.z, x0.z, acc0); acc0 = fmaf(w.w, x0.w, acc0);
+                    if (two) {
+                        const float4 x1 = *reinterpret_cast<const float4*>(&xs[k0 + 1][v]);
+                        acc1 = fmaf(w.x, x1.x, acc1); acc1 = fmaf(w.y, x1.y, acc1);
+                        acc1 = fmaf(w.z, x1.z, acc1); acc1 = fmaf(w.w, x1.w, acc1);
+                    }
+                }
+                const int prow = inj ? LR + warp : row0 + r;
+                const float v0 = warp_sum(acc0);
+                if (lane == 0) part[((size_t) k0 * Q8_NKC + kc) * PR + prow] = v0;
+                if (two) {
+                    const float v1 = warp_sum(acc1);
+                    if (lane == 0) part[((size_t) (k0 + 1) * Q8_NKC + kc) * PR + prow] = v1;
+                }
+            }
+        }
+    } else {
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
         if (r >= nrows) break;
         float acc[T];
 #pragma unroll
@@ -2292,6 +2332,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
             const float v = warp_sum(acc[k]);
             if (lane == 0) part[((size_t) k * Q8_NKC + kc) * PR + prow] = v;
         }
+    }
     }
 }
 
@@ -4008,6 +4049,29 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     }();
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
     const bool pfs = (pfs_env >= 0) ? (pfs_env != 0) : hc_q8_sm80_fast();
+#if defined(__HIPCC__)
+    static const bool r2_env = [] {
+        const char* v = std::getenv("STRATA_GR_Q8_R2");
+        return v != nullptr && v[0] == '1';
+    }();
+    static int r2_arch[64] = {};
+    bool lite_gfx1030_r2 = false;
+    if constexpr (N == 2048 && HC == 4 && LR == 256) {
+        if (r2_env) {
+            int dev = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                if (r2_arch[dev] == 0) {
+                    cudaDeviceProp p{};
+                    r2_arch[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                                    p.warpSize == 32 && gfx_arch_is(p.gcnArchName, "gfx1030")) ? 2 : 1;
+                }
+                lite_gfx1030_r2 = (r2_arch[dev] == 2);
+            }
+        }
+    }
+#else
+    constexpr bool lite_gfx1030_r2 = false;
+#endif
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (ts && pfs) gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else if (ts) {
@@ -4019,6 +4083,8 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
         if (down_mode == 1) gr_down_q8_sm70_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
         else gr_down_q8_fast_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
 #endif
+    } else if (lite_gfx1030_r2) {
+        gr_down_q8_kernel<T, 2><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     } else gr_down_q8_kernel<T><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
 #if !STRATA_GR_FAST_BUILD
@@ -4292,7 +4358,12 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         }
         return q8;
     }
-    if (rdna_gr_enabled()) {
+    const bool rdna_lite_bf16 = (N == 2048 && HC == 4 && LR == 256);
+    if (rdna_gr_enabled() && (!rdna_lite_bf16 || (a[0].s_down == nullptr && a[0].s_up == nullptr))) {
+        if (rdna_lite_bf16) {
+            for (int t = 0; t < n_tok; ++t) m.a[t].q8_mixed = nullptr;
+            q8 = false;
+        }
         rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
         const cudaError_t er = cudaGetLastError();
         if (er != cudaSuccess) {

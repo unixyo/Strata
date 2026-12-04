@@ -34,4 +34,8 @@ void native_moe_combine_multi_hits(const float* hits, const float* weights, cons
 void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,
                                          const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
                                          void* stream);
+/// S26 STRATA_LFUSE on direct-parts paths (no 0.0f + hit add): vec4 when k == KU and 16-byte aligned.
+void native_moe_combine_multi_direct_gated(const float* parts, const float* weights, const float* shared,
+                                           const float* shared_gate, float* output, int64_t n_embd, int64_t k,
+                                           int n_tok, void* stream);
 }

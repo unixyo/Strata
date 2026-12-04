@@ -25,6 +25,7 @@
 namespace strata::kernels {
 
 bool rdna_q6k_enabled();
+bool rdna2_head_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2, float* y2, int n_out2);
@@ -384,6 +385,23 @@ bool rdna_q6k_enabled() {
     return env == 1 ? true : arch_is_rdna3_or_4();
 }
 
+bool rdna2_head_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("STRATA_RDNA2_HEAD");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!env) return false;
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (ok[dev] == 0) {
+        cudaDeviceProp p{};
+        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 &&
+                   gfx_arch_is(p.gcnArchName, "gfx1030")) ? 2 : 1;
+    }
+    return ok[dev] == 2;
+}
+
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     return rdna_kq_mmvq2(type, w, xq, y, n_in, n_out, ncols, stream, nullptr, nullptr, 0);
 }
@@ -437,7 +455,9 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
-    if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    const bool full_on = rdna_q6k_enabled();
+    const bool head_on = !full_on && rdna2_head_enabled() && n_out >= 32768 && w2v == nullptr;
+    if ((!full_on && !head_on) || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
@@ -484,6 +504,7 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
 #else
 
 bool rdna_q6k_enabled() { return false; }
+bool rdna2_head_enabled() { return false; }
 bool rdna_q6k_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }

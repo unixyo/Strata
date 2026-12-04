@@ -5,6 +5,7 @@
 // split-K down + partial-folding up (opt-in via STRATA_GR_RDNA=1 or STRATA_HIP_FAST_DEC=1 on gfx11).
 // Ported from MIT Strata-rdna3 with CU-count-safe persistent fusion gating and WDDM-safe wall_clock64() spin guards
 // (rdna3_wddm_guard.hpp), operating directly on 0.2.18 FusedGrArgs (BF16 and s_down/s_up per-32 FP32-scale int8).
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -26,12 +27,19 @@ void rdna_gr_init();
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, PR = LR + HC;
+constexpr auto kGeom = strata::core::kCompiledGeometry;
+constexpr int N = kGeom.n_embd, HC = kGeom.hc, D = N * HC, LR = kGeom.hc_lr, PR = LR + HC;
 constexpr int H = N / 2;
 constexpr int TH = 256, WV = TH / 32;
 constexpr int HQ = H / 8 / 32;
 constexpr int UC = 16;
 constexpr int UB = N / UC;
+constexpr int UP_STEPS = LR / (4 * 8);
+constexpr bool kLite = (N == 2048 && HC == 4 && LR == 256);
+constexpr bool kLegacy = (N == 2560 && HC == 4 && LR == 320);
+static_assert(!(kLite || kLegacy) ||
+              (H % (8 * 32) == 0 && LR % (4 * 8) == 0 && LR % (2 * WV) == 0 && HC * UC * 4 == TH && N % UC == 0),
+              "rdna_gr geometry invariant");
 
 unsigned* g_gr_bar[64] = {};
 int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
@@ -123,9 +131,9 @@ __global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
     for (int r = 0; r < RW; ++r) {
         const int row = (rg * WV + wv) * RW + r;
         act[r] = row < LR || (row < PR && m.a[0].w_inject != nullptr);
-        const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D : m.a[0].w_inject + (size_t) (row - LR) * D;
-        const uint4* w4 = reinterpret_cast<const uint4*>(wbase + c * N + h * H);
         if (act[r]) {
+            const uint16_t* wbase = row < LR ? m.a[0].w_down + (size_t) row * D : m.a[0].w_inject + (size_t) (row - LR) * D;
+            const uint4* w4 = reinterpret_cast<const uint4*>(wbase + c * N + h * H);
 #pragma unroll
             for (int q = 0; q < HQ; ++q) wv4[r][q] = ntload(w4 + lane + 32 * q);
         }
@@ -186,16 +194,21 @@ __global__ void __launch_bounds__(TH) rdna_gr_down(RdnaGr m) {
             }
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
+                if (!act[r]) continue;
                 acc0[r] = dot8(wv4[r][q], a0, a1, acc0[r]);
-                acc1[r] = dot8(wv4[r][q], b0, b1, acc1[r]);
+                if (two) acc1[r] = dot8(wv4[r][q], b0, b1, acc1[r]);
             }
         }
 #pragma unroll
         for (int r = 0; r < RW; ++r) {
+            if (!act[r]) continue;
             const int row = (rg * WV + wv) * RW + r;
-            const float v0 = wsum(acc0[r]), v1 = wsum(acc1[r]);
-            if (act[r] && lane == 0) m.part[((size_t) k0 * 2 * HC + slice) * PR + row] = v0;
-            if (act[r] && lane == 1 && two) m.part[((size_t) (k0 + 1) * 2 * HC + slice) * PR + row] = v1;
+            const float v0 = wsum(acc0[r]);
+            if (lane == 0) m.part[((size_t) k0 * 2 * HC + slice) * PR + row] = v0;
+            if (two) {
+                const float v1 = wsum(acc1[r]);
+                if (lane == 1) m.part[((size_t) (k0 + 1) * 2 * HC + slice) * PR + row] = v1;
+            }
         }
     }
 }
@@ -375,22 +388,22 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     const int t = threadIdx.x;
     const int rr = t >> 2, q = t & 3;
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
-    uint4 w[10];
-    uint2 w8[10];
-    float d8[10];
+    uint4 w[UP_STEPS];
+    uint2 w8[UP_STEPS];
+    float d8[UP_STEPS];
     if constexpr (Q8) {
         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
         const float* su = m.a[0].s_up;
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) {
+        for (int u = 0; u < UP_STEPS; ++u) {
             w8[u] = ntload2(w2 + q + 4 * u);
             d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
         }
     } else {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
-        for (int u = 0; u < 10; ++u) w[u] = ntload(w4 + q + 4 * u);
+        for (int u = 0; u < UP_STEPS; ++u) w[u] = ntload(w4 + q + 4 * u);
     }
     float rv[T], wn = m.a[0].w_norm[i];
 #pragma unroll
@@ -404,6 +417,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __syncthreads();
     for (int idx = t; idx < T * PR; idx += TH) {
         const int k = idx / PR, j = idx - k * PR;
+        if (j >= LR && (bx != 0 || m.a[0].w_inject == nullptr)) continue;
         const float* p = m.part + (size_t) k * 2 * HC * PR + j;
         float s = 0.0f;
 #pragma unroll
@@ -430,7 +444,7 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     for (int k = 0; k < T; ++k) {
         float a = 0.0f;
 #pragma unroll
-        for (int u = 0; u < 10; ++u) {
+        for (int u = 0; u < UP_STEPS; ++u) {
             const int j = (q + 4 * u) * 8;
             if constexpr (A8) a = fmaf(d8[u] * lod[k][j >> 5], (float) dot8i(w8[u], *reinterpret_cast<const uint2*>(&loq[k][j >> 2])), a);
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
@@ -518,7 +532,12 @@ bool gr_fused_requested() {
 
 template <int T>
 void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev) {
+    if constexpr (!(kLite || kLegacy)) {
+        (void) m; (void) st; (void) sb; (void) si; (void) dev;
+        return;
+    } else {
     if (sb) gpu_stamp(sb, si, st);
+    if constexpr (kLegacy) {
     if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
         const bool fused_req = gr_fused_requested();
         constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
@@ -545,34 +564,48 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
         return;
     }
+    }
     rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);
     if (sb) gpu_stamp(sb, si + 1, st);
     rdna_gr_up<T><<<UB, TH, 0, st>>>(m);
+    }
 }
 
 }  // namespace
 
 bool rdna_gr_enabled() {
+    if constexpr (!(kLite || kLegacy)) return false;
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_GR_RDNA")) return v[0] == '1' ? 1 : 0;
         if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
         return 0;
     }();
     if (env == 0) return false;
-    if (env == 1) return true;
     static int arch_ok[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (arch_ok[dev] == 0) {
-        cudaDeviceProp p{};
-        arch_ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                        (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+    if constexpr (kLite) {
+        if (env != 1) return false;
+        if (arch_ok[dev] == 0) {
+            cudaDeviceProp p{};
+            arch_ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                            p.warpSize == 32 && gfx_arch_is(p.gcnArchName, "gfx1030")) ? 2 : 1;
+        }
+        return arch_ok[dev] == 2;
+    } else {
+        if (env == 1) return true;
+        if (arch_ok[dev] == 0) {
+            cudaDeviceProp p{};
+            arch_ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                            (gfx_arch_is_gfx11_wmma(p.gcnArchName) || gfx_arch_is_gfx12(p.gcnArchName))) ? 2 : 1;
+        }
+        return arch_ok[dev] == 2;
     }
-    return arch_ok[dev] == 2;
 }
 
 // Once per card, from the verifier's init (fused_gr_check), outside any stream capture: the fused read's grid barrier word.
 void rdna_gr_init() {
+    if constexpr (!kLegacy) return;
     if (!gr_fused_requested()) return;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64 || g_gr_bar[dev] != nullptr) return;

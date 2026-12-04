@@ -553,6 +553,29 @@ template <bool DPP> __device__ __forceinline__ float reduce12(const float (&part
     const float r1 = (hi2 ? r2[1] : r2[0]) + shfl_x<DPP, 2>(hi2 ? r2[0] : r2[1]);
     return r1 + shfl_x<DPP, 1>(r1);
 }
+template <bool DPP, int H>
+__device__ __forceinline__ float reduce_pre75(const float (&p)[H], int lane) {
+    if constexpr (H == 8) {
+        float r8[8];
+#pragma unroll
+        for (int h = 0; h < 8; ++h) r8[h] = p[h] + shfl_x<DPP, 16>(p[h]);
+        const bool b8 = (lane & 8) != 0;
+        float r4[4];
+#pragma unroll
+        for (int h = 0; h < 4; ++h)
+            r4[h] = (b8 ? r8[h + 4] : r8[h]) + shfl_x<DPP, 8>(b8 ? r8[h] : r8[h + 4]);
+        const bool b4 = (lane & 4) != 0;
+        float r2[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            r2[h] = (b4 ? r4[h + 2] : r4[h]) + shfl_x<DPP, 4>(b4 ? r4[h] : r4[h + 2]);
+        const bool b2 = (lane & 2) != 0;
+        const float r1 = (b2 ? r2[1] : r2[0]) + shfl_x<DPP, 2>(b2 ? r2[0] : r2[1]);
+        return r1 + shfl_x<DPP, 1>(r1);
+    } else {
+        return reduce12<DPP>(p, lane);
+    }
+}
 __device__ __forceinline__ int head_of_lane(int lane) {
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
@@ -637,11 +660,12 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
             cc[j] = warp + WARPS * (i + j);
             all_ok = all_ok && cc[j] < n_here && srow[cc[j]] >= 0;
         }
+        constexpr int P = (G == 8 ? 8 : 16);
         if (all_ok) {
             float kk[NC][8];
 #pragma unroll
             for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
-            float pp[NC][16];
+            float pp[NC][P];
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -654,8 +678,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
 #pragma unroll
             for (int j = 0; j < NC; ++j) {
 #pragma unroll
-                for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
-                const float sj = reduce12<DPP_>(pp[j], lane);
+                for (int h = G; h < P; ++h) pp[j][h] = 0.0f;
+                const float sj = reduce_pre75<DPP_>(pp[j], lane);
                 if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
             }
         } else {
@@ -667,7 +691,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                 }
                 float k8[8];
                 load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
-                float part[16];
+                float part[P];
 #pragma unroll
                 for (int h = 0; h < G; ++h) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -676,8 +700,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                               k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
                 }
 #pragma unroll
-                for (int h = G; h < 16; ++h) part[h] = 0.0f;
-                const float s = reduce12<DPP_>(part, lane);
+                for (int h = G; h < P; ++h) part[h] = 0.0f;
+                const float s = reduce_pre75<DPP_>(part, lane);
                 if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
             }
         }

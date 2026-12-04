@@ -2567,6 +2567,13 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
+#if defined(STRATA_USE_HIP)
+        } else if (T > 1 && N == 2048 && g.n_expert == 256 && K == 8 &&
+                   [] { const char* v = std::getenv("STRATA_ROUTE_WIN"); return v != nullptr && v[0] == '1'; }() &&
+                   !std::getenv("STRATA_ROUTE_PER_TOKEN") && !std::getenv("STRATA_ROUTE_PROJ_PER_TOKEN")) {
+            bf16_gemv_fp32_mmvf_cols(mixed_, bf16("mlp.gate.weight"), logits_, (int) N, 256, T, cs);
+            router_top10(logits_, T, 256, 8, ids_, w_, cs);
+#endif
         } else {
             for (int t = 0; t < T; ++t) {
                 bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
