@@ -240,6 +240,18 @@ inline bool g_qfuse_hc() {
     return false;
 #endif
 }
+#if defined(STRATA_USE_HIP)
+inline bool verify_is_gfx1030() {
+    static strata::core::PerDeviceFlag<> gfx1030_dev;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return gfx1030_dev.get(dev, [](int d) {
+        cudaDeviceProp p{};
+        return cudaGetDeviceProperties(&p, d) == cudaSuccess && p.warpSize == 32 &&
+               strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1030");
+    });
+}
+#endif
 // STRATA_GRAPH_PRIO=1 (opt-in): the window graph's kernel nodes keep their capturing stream's
 // priority (side_ high, sh_cs_ low).  Unset / 0: every node at the launch stream's priority, as before.
 [[maybe_unused]] inline bool graph_prio_on() {   // (every HIP caller is guarded off)
@@ -2670,7 +2682,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool native512 = dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10;
 #if defined(STRATA_USE_HIP)
         const bool exact256 = dec_batch && n > 1 && n <= 8 && w_router != nullptr &&
-                              N == 2048 && NE == 256 && K == 8 &&
+                              N == 2048 && NE == 256 && K == 8 && verify_is_gfx1030() &&
                               route_window_on() && layer_native_bf16_enabled() &&
                               !std::getenv("STRATA_ROUTE_PER_TOKEN") &&
                               !std::getenv("STRATA_ROUTE_PROJ_PER_TOKEN");
@@ -2992,7 +3004,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
 #if defined(STRATA_USE_HIP)
-                if (N == 2048 && NE == 256 && K == 8)
+                if (N == 2048 && NE == 256 && K == 8 && verify_is_gfx1030())
                     native_moe_combine_multi_direct_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
                 else
 #endif

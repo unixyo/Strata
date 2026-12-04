@@ -362,8 +362,8 @@ struct RdnaQ81 {
 template <int T>
 __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     __shared__ int last;
-    __syncthreads();
     __threadfence();
+    __syncthreads();
     if (threadIdx.x == 0) {
         unsigned* c = m.a[0].q8_cnt + d0 / 32;
         last = __hip_atomic_fetch_add(c, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == 1u;
@@ -615,9 +615,9 @@ __global__ void __launch_bounds__(TH) rdna_gr_up_q8_raw(RdnaGr m) {
 int rdna_gr_q8_a8_mode() {
     static const int mode = [] {
         const char* v = std::getenv("STRATA_GR_RDNA_Q8_MODE");
-        if (!v || v[0] == '\0') return 3;   // bit 0 = down A8 (sdot4), bit 1 = up A8 (sdot4)
+        if (!v || v[0] == '\0') return 0;   // conservative default: 0 = W8A32; opt-in bit 0 = down A8, bit 1 = up A8
         const int x = std::atoi(v);
-        return (x >= 0 && x <= 3) ? x : 3;
+        return (x >= 0 && x <= 3) ? x : 0;
     }();
     return mode;
 }

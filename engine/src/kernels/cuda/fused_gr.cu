@@ -2356,7 +2356,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
     __syncthreads();
     for (int i = t; i < T * PR; i += THREADS) {
         const int k = i / PR, r = i - k * PR;
-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
+        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
@@ -2495,7 +2495,7 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
     __syncthreads();
     for (int i = t; i < T * PR; i += Q32_THREADS) {
         const int k = i / PR, r = i - k * PR;
-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
+        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
@@ -2862,7 +2862,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
     __syncthreads();
     for (int i = t; i < T * PR; i += THREADS) {
         const int k = i / PR, r = i - k * PR;
-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
+        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
@@ -2957,7 +2957,7 @@ __global__ void __launch_bounds__(THREADS) gr_mid_q8_kernel(GrMulti m, const flo
     }
     __syncthreads();
     for (int r = t; r < PR; r += THREADS) {
-        if (r >= LR && m.a[k].w_inject == nullptr) continue;
+        if (r >= LR && (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr)) continue;
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
@@ -3518,7 +3518,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_bf16tc_kernel(GrMulti m, con
     __syncthreads();
     for (int i = t; i < T * PR; i += THREADS) {
         const int k = i / PR, r = i - k * PR;
-        if (r >= LR && (blockIdx.x != 0 || m.a[k].w_inject == nullptr)) continue;
+        if (r >= LR && (blockIdx.x != 0 || (m.a[k].w_inject == nullptr && m.a[k].q8_inject == nullptr))) continue;
         float sum = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) {
@@ -4350,7 +4350,8 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
     if (a[0].q8_down != nullptr && a[0].q8_up != nullptr) {   // inject: Q8_0 copy, or the BF16 rows
-        const bool rdna_lite_q8 = (N == 2048 && HC == 4 && LR == 256) && rdna_gr_enabled();
+        const bool want_q32_nocnt = (a[0].q8_cnt == nullptr && q32_no_cnt && q8);
+        const bool rdna_lite_q8 = (N == 2048 && HC == 4 && LR == 256) && rdna_gr_enabled() && !want_q32_nocnt;
         if (rdna_lite_q8) {
             bool q8_ok = a[0].q8_cnt != nullptr;
             for (int t = 0; t < n_tok; ++t) q8_ok = q8_ok && a[t].q8_mixed != nullptr;
@@ -4373,14 +4374,14 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
     const bool rdna_lite_bf16 = (N == 2048 && HC == 4 && LR == 256);
-    if (rdna_gr_enabled() && (!rdna_lite_bf16 || (a[0].s_down == nullptr && a[0].s_up == nullptr))) {
-        if (rdna_lite_bf16) {
-            bool q8_ok = a[0].q8_cnt != nullptr;
-            for (int t = 0; t < n_tok; ++t) q8_ok = q8_ok && a[t].q8_mixed != nullptr;
-            if (!q8_ok)
-                for (int t = 0; t < n_tok; ++t) m.a[t].q8_mixed = nullptr;
-            q8 = q8_ok;
-        }
+    const bool want_q32_nocnt = (a[0].q8_cnt == nullptr && q32_no_cnt && q8);
+    if (rdna_gr_enabled() && !want_q32_nocnt && (!rdna_lite_bf16 || (a[0].s_down == nullptr && a[0].s_up == nullptr))) {
+        // rdna_gr's 16-col q8_tail always needs a non-null q8_cnt counter buffer (guard both lite and legacy).
+        bool q8_ok = a[0].q8_cnt != nullptr;
+        for (int t = 0; t < n_tok; ++t) q8_ok = q8_ok && a[t].q8_mixed != nullptr;
+        if (!q8_ok)
+            for (int t = 0; t < n_tok; ++t) m.a[t].q8_mixed = nullptr;
+        q8 = q8_ok;
         rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
         const cudaError_t er = cudaGetLastError();
         if (er != cudaSuccess) {
