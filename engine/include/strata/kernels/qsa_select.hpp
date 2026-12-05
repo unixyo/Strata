@@ -83,6 +83,15 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                                                    ///< chosen by this, not by the capacity max_blocks (a long
                                                    ///< --max-context otherwise sends every short prompt to the slow one).
                                                    ///< CUDA uses the bound only on sm_75; HIP keeps its existing policy.
+
+/// The most blocks (n_bid + 1) a query may have for the decode register top-k (1,024 threads x 33 blocks: contexts up
+/// to ~135K cells), which a decode call takes whenever the capacity max_blocks is within it.
+inline constexpr int64_t kTopkRegBlocks = 1024 * 33;
+/// qsa_block_topk for a decode call whose every query has at most kTopkRegBlocks blocks (the caller's guarantee; a
+/// captured graph keeps it per window) while max_blocks, the score rows' stride, may be larger: the dispatch then goes as
+/// for a capacity of kTopkRegBlocks - the register kernel where qsa_block_topk would take the wide one.  The same ids.
+void qsa_block_topk_short(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                          const QsaShapes& s, int32_t* ids, void* stream);
                                                    ///< Omit it for captured graphs whose context can grow after capture.
 /// The same ids on a thread-block cluster of 8 CTAs per query (sm_90+, CUDA; S19). qsa_block_topk takes it for calls
 /// of up to 16 queries unless STRATA_QSA_CLUSTER=0. False (nothing launched) where it cannot run: HIP, a card or a

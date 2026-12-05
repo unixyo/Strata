@@ -701,6 +701,7 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
 constexpr int TK_T = 1024;
 constexpr int TK_PER = 33;
+static_assert(kTopkRegBlocks == (int64_t) TK_T * TK_PER, "qsa_select.hpp's kTopkRegBlocks is the register kernel's reach");
 #if defined(__HIPCC__)
 // AMD (RDNA, wave32): a 1,024-thread block may use 192 VGPRs per lane, so the keys of 66 blocks per thread fit - contexts
 // up to 4 * 1024 * 66 = 270,336 cells (the 262,144 --max-context) keep the register kernel. NVIDIA's 64 registers per
@@ -3013,8 +3014,11 @@ bool topk_sample_on() {
 }
 #endif
 
-void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
+namespace {
+// qsa_block_topk's dispatch; `cap_blocks` (<= max_blocks) is the most blocks a query of the call can have when the
+// caller knows a smaller one than the capacity (qsa_block_topk_short), max_blocks stays the score rows' stride
+void block_topk_dispatch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                         const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int64_t cap_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
@@ -3031,7 +3035,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
 #endif
 #if !defined(__HIPCC__)
     // Turing decode (a window's few queries, no block count): the split kernels above; the same ids
-    if (!old && active_blocks <= 0 && max_blocks >= 16384 && s.idx_block == R &&
+    if (!old && active_blocks <= 0 && cap_blocks >= 16384 && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s) && topk_split_device() &&
         qsa_block_topk_split(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream)) {
         const cudaError_t e = cudaGetLastError();
@@ -3055,7 +3059,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const bool counted = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks &&
                          (any_card || topk_active_turing_device());
 #endif
-    const int64_t reach = counted && active_blocks < max_blocks ? active_blocks : max_blocks;
+    const int64_t reach = counted && active_blocks < cap_blocks ? active_blocks : cap_blocks;
     const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);
 #if defined(__HIPCC__)
     // gfx1201: below ~28K cells (7,168 blocks) the 1,024-thread kernel's fixed cost loses to the ref.  STRATA_TOPK_REG_MIN_BLOCKS
@@ -3103,6 +3107,18 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+}  // namespace
+
+void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
+    block_topk_dispatch(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks, max_blocks);
+}
+
+void qsa_block_topk_short(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                          const QsaShapes& s, int32_t* ids, void* stream) {
+    block_topk_dispatch(scores, steps, nq, max_blocks, cap, s, ids, stream, -1,
+                        max_blocks < kTopkRegBlocks ? max_blocks : kTopkRegBlocks);
 }
 
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
