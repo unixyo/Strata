@@ -13,7 +13,7 @@
 // into the arena, and once per model file after the load (experts.bin, the pack's dense.bin and embd.bin, the GGUF shards of --native except the
 // PLE table's, whose rows are read directly).  It is advice for clean pages: a file still mapped keeps its mapped pages, a failure is ignored, no
 // file is written or deleted, and what a later reader needs is read from the drive again.  Automatic on the device class (arch_defaults.hpp,
-// igpu_cache_drop_default); STRATA_NO_ARENA_CACHE_DROP=1 turns it off (research / A-B only).
+// igpu_cache_drop_default) or when STRATA_ARENA_CACHE_DROP=1 is set on Linux; STRATA_NO_ARENA_CACHE_DROP=1 turns it off (wins over both).
 //
 // Pure pieces, so they can be tested without a GPU: drop_range (one range of an open file), drop_file (a whole file by path), enabled, the
 // meminfo reader, the draft line.
@@ -44,16 +44,22 @@ inline std::atomic<bool>& arena_cache_drop_flag() {
 
 namespace page_cache_drop {
 
+/// STRATA_ARENA_CACHE_DROP: starting with '1' turns the give-back on for any Linux device (STRATA_NO_ARENA_CACHE_DROP still wins).
+inline bool on_by_env() {
+    const char* e = std::getenv("STRATA_ARENA_CACHE_DROP");
+    return e != nullptr && e[0] == '1';
+}
+
 /// STRATA_NO_ARENA_CACHE_DROP: anything but empty or 0 turns the give-back off.
 inline bool off_by_env() {
     const char* e = std::getenv("STRATA_NO_ARENA_CACHE_DROP");
     return e != nullptr && e[0] != '\0' && e[0] != '0';
 }
 
-/// Whether the engine gives the cache back: Linux, the device class set the flag, the switch is not set.
+/// Whether the engine gives the cache back: Linux, the device class set the flag or STRATA_ARENA_CACHE_DROP=1 is set, and the veto switch is not set.
 inline bool enabled() {
 #if defined(__linux__)
-    return arena_cache_drop_flag().load(std::memory_order_relaxed) && !off_by_env();
+    return (arena_cache_drop_flag().load(std::memory_order_relaxed) || on_by_env()) && !off_by_env();
 #else
     return false;
 #endif

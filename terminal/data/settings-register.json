@@ -1256,6 +1256,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ARENA_CACHE_DROP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/page_cache_drop.hpp",
+     "line": 49,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "core",
+   "note": "opt-in on Linux: give the model files' cached pages back during and after the expert arena load on any device (STRATA_NO_ARENA_CACHE_DROP=1 still wins)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ARENA_FALLBACK_RESIDENT",
    "backends": [
     "cuda-hip"
@@ -43547,7 +43575,7 @@
    "reads": [
     {
      "file": "engine/include/strata/core/page_cache_drop.hpp",
-     "line": 49,
+     "line": 55,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
