@@ -45,3 +45,10 @@ if(_strata_geo_header)
 else()
   message(STATUS "strata: compiled geometry flash_next (default)")
 endif()
+
+# The looped-core adapter (--loop-adapter, include/strata/kernels/loop_adapter.hpp) belongs to the q4_lite shape only.  The root
+# project defines STRATA_WITH_LOOP from this; every other shape, and the Metal and SYCL projects, compile the text they had before.
+set(STRATA_WITH_LOOP_BUILD OFF)
+if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  set(STRATA_WITH_LOOP_BUILD ON)
+endif()
