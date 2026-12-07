@@ -26,11 +26,12 @@ WRITTEN_KEY = "args_written"
 
 #: option groups the engine takes more than one of, or that make sense only together: kept whole
 #: (the control vector options of the experimental speed projection and the person's own vectors, #3216; the looped adapter's;
-#: the Korean code-switching filter's table and its request defaults)
+#: the Korean code-switching filter's table and its request defaults; DFlash2's confidence inside a <think> span)
 USER_KEPT_FLAGS = frozenset({"--control-vector", "--control-vector-scaled", "--control-vector-layer-range", "--cvec-mode",
                              "--cvec-dir", "--loop-adapter", "--loop-passes", "--loop-coda", "--loop-cd-omega",
                              "--loop-cd-thinking", "--loop-cd-think-ids", "--loop-think-only",
-                             "--ko-filter-table", "--ko-filter", "--ko-filter-delta", "--ko-filter-para-delta"})
+                             "--ko-filter-table", "--ko-filter", "--ko-filter-delta", "--ko-filter-para-delta",
+                             "--draft-conf-think"})
 
 
 #: options that take more than one value, and how many (``--control-vector-layer-range 4 44``): written as separate argv

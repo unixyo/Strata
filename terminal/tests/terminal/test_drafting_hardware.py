@@ -160,6 +160,26 @@ class WhereTheEngineCanRunIt(unittest.TestCase):
             self.assertNotIn("--draft-conf", c["args"], "back to MTP: DFlash2's confidence goes with it")
             self.assertEqual(c["args"][c["args"].index("--spec") + 1], "5", "and the MTP window is untouched")
 
+    def test_a_think_confidence_the_person_set_stays_with_dflash2_only(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        pack = drafting.pack_path(tmp.name)
+        pack.parent.mkdir(parents=True)
+        pack.write_bytes(b"x" * (2 << 20))
+        with serving_dflash2():
+            c = {"model_name": GYRO, "drafting": "dflash2", "args": ["--pack", "/d/packs/g", "--mtp", "/d/mtp/rt", "--draft-conf-think", "0.2"],
+                 "user_args": ["--draft-conf-think", "0.2"]}
+            drafting.apply(c, klass="blackwell", data_dir=tmp.name, backend="cuda", archs=["sm_120"])
+            self.assertEqual(c["args"][c["args"].index("--draft") + 1], "dflash2")
+            self.assertEqual(c["args"][c["args"].index("--draft-conf-think") + 1], "0.2")
+            self.assertEqual(c["args"].count("--draft-conf-think"), 1)
+            layer = Path(tmp.name) / "mtp" / "rt"                  # the MTP layer is on this computer
+            layer.mkdir(parents=True)
+            (layer / "experts.bin").write_bytes(b"e")
+            c = {"model_name": GYRO, "drafting": "mtp", "args": ["--pack", "/d/packs/g", "--mtp", str(layer), "--draft", "dflash2", "--draft-conf-think", "0.2"]}
+            drafting.apply(c, klass="blackwell", data_dir=tmp.name, backend="cuda", archs=["sm_120"])
+            self.assertNotIn("--draft-conf-think", c["args"], "back to MTP: the think confidence goes with DFlash2")
+
     def test_the_plan_reports_whether_this_computer_can_run_it(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

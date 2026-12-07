@@ -1845,8 +1845,8 @@ def needs_mtp(mode: Any, *, klass: str = "other", model_name: str | None = None,
 
 
 #: The engine options of the DFlash2 drafter; none of them goes with the MTP.
-DRAFT_FLAGS = {"--draft": True, "--draft-model": True, "--draft-conf": True, "--draft-mtp-spec": True, "--draft-fallback": True, "--draft-cap": True,
-               "--draft-rule": True, "--draft-mtp-min-p": True, "--draft-tap": True}
+DRAFT_FLAGS = {"--draft": True, "--draft-model": True, "--draft-conf": True, "--draft-conf-think": True, "--draft-mtp-spec": True, "--draft-fallback": True,
+               "--draft-cap": True, "--draft-rule": True, "--draft-mtp-min-p": True, "--draft-tap": True}
 #: The engine options of the MTP layer; none of them goes with DFlash2 (``--mtp-max-t`` is left: DFlash2 reads it too).
 MTP_ONLY_FLAGS = {"--mtp": True, "--mtp-q4": True, "--mtp-hnorm": True, "--mtp-window": True, "--mtp-draft-vocab": True, "--spec-min-p": True, "--batch-mtp": False}
 
@@ -2055,6 +2055,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         else:
             i = flags.index("--spec")
             del flags[i:i + 2]
+        think_conf = _flag_value(args, "--draft-conf-think")     # nothing generates it: always the person's
+        if think_conf is not None:
+            flags += ["--draft-conf-think", think_conf]
         cfg["args"] = base + flags
     return decision
 

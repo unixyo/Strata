@@ -1205,6 +1205,7 @@ struct Options {
     /// Unset: `--draft dflash2` means none (the owner's order: the DFlash2 and the MTP layer are never loaded together unless asked); `--draft auto` needs both.
     std::string draft_fallback;
     double draft_conf = 0.0;   ///< --draft-conf P: with --draft dflash2 the window ends where the product of the selector's probabilities falls below P (replaces --spec-min-p)
+    double draft_conf_think = -1.0;   ///< --draft-conf-think P: draft_conf inside a <think> span (< 0: draft_conf)
     /// --draft auto (serve): both drafters stay current and each request picks one (its key draft=mtp|dflash2, else draft_rule); the CLI treats auto as dflash2
     bool draft_auto = false;
     std::string draft_rule = "df2";   ///< --draft-rule df2|mtp|learn: what a request without a draft= key gets
@@ -1399,6 +1400,7 @@ void usage() {
                  "                       mtp = load both, the MTP drafts if DFlash2 cannot start (--draft auto always loads both)\n"
                  "                       (the MTP layer's ~0.9 GiB of VRAM goes to the expert cache; --mtp DIR is still needed for DIR/draft_vocab.bin)\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0 = --spec-min-p)\n"
+                 "  --draft-conf-think P  with --draft dflash2: the --draft-conf inside a <think> span (default -1 = --draft-conf)\n"
                  "  --draft auto         (serve) both drafters stay current; a request picks one: draft=mtp|dflash2, else --draft-rule df2|mtp|learn;\n"
                  "                       MTP requests use --draft-mtp-spec N (default 4) and --draft-mtp-min-p P\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 8 on Strix Halo / iGPU and on Blackwell cc 12.0 with 48 GB or more, 6 on other Blackwell, --spec as given elsewhere)\n"
@@ -1657,6 +1659,13 @@ bool ko_prompt_in_think(const Id* ids, size_t n, int32_t think_start, int32_t th
         if (think_start >= 0 && (int64_t) ids[i] == think_start) return true;
     }
     return false;
+}
+
+// The <think> span state after one committed token (--draft-conf-think), apart from the Korean filter's and the loop's.
+bool draft_think_step(bool in_think, int32_t tok, int32_t th_start, int32_t th_end) {
+    if (th_end >= 0 && tok == th_end) return false;
+    if (th_start >= 0 && tok == th_start) return true;
+    return in_think;
 }
 
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
@@ -4445,6 +4454,10 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
+        else if (a == "--draft-conf-think") {
+            const double v = std::atof(next("--draft-conf-think"));
+            o.draft_conf_think = v < 0.0 ? -1.0 : std::min(v, 1.0);
+        }
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
@@ -8862,6 +8875,16 @@ int main(int argc, char** argv) {
         if (o.batch > 0)
             std::fprintf(stderr, "strata generate: --ko-filter-table: --batch slot rows decode without the filter (it applies to the solo decode windows)\n");
     }
+    // the <think> / </think> of --draft-conf-think: the loaded loop adapter's, else the Korean filter's, else the Qwen4 IDs
+    int32_t draft_th_start = ko_think_start >= 0 ? ko_think_start : n_vocab == 248320 ? 248068 : -1;
+    int32_t draft_th_end = ko_think_end >= 0 ? ko_think_end : n_vocab == 248320 ? 248069 : -1;
+#ifdef STRATA_WITH_LOOP
+    if (strata::kernels::loop_adapter().loaded()) {
+        const auto& la = strata::kernels::loop_adapter();
+        if (la.think_start_id >= 0) draft_th_start = la.think_start_id;
+        if (la.think_end_id >= 0) draft_th_end = la.think_end_id;
+    }
+#endif
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -19578,6 +19601,7 @@ int main(int argc, char** argv) {
             // tuning keys (setup's calibration measures settings without restarting the engine): the PCIe share of
             // the missed experts and the draft-probability floor, for this request only
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
+            double req_draft_conf = o.draft_conf, req_draft_conf_think = o.draft_conf_think;   // draft_conf=F, draft_conf_think=F (< 0: draft_conf)
             std::string req_draft;   // draft=mtp|dflash2 (--draft auto): which drafter this request uses
             bool req_min_p_set = false;
             double req_pipe = -1.0;   // --prefill-pipe for this request (setup's calibration of a layer split)
@@ -19656,6 +19680,8 @@ int main(int argc, char** argv) {
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
+                    else if (key == "draft_conf") req_draft_conf = std::clamp((double) fv, 0.0, 1.0);
+                    else if (key == "draft_conf_think") req_draft_conf_think = fv < 0.0f ? -1.0 : std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
@@ -22566,6 +22592,8 @@ int main(int argc, char** argv) {
                                            ko_prompt_in_think(ids.data(), ids.size(), ko_think_start, ko_think_end),
                                            ko_think_start, ko_think_end, ko_tool_start, ko_tool_end);
             }
+            bool draft_in_think = ko_prompt_in_think(ids.data(), ids.size(), draft_th_start, draft_th_end);
+            auto active_draft_conf = [&] { return (draft_in_think && req_draft_conf_think >= 0.0) ? req_draft_conf_think : req_draft_conf; };
             const bool ko_on = ko_state.enabled();
             std::vector<float> ko_rows(WS * 4, 0.0f);
             ver.clear_ko_row_shifts();
@@ -23573,7 +23601,13 @@ int main(int argc, char** argv) {
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
+                    const double dc = active_draft_conf();
+                    double chain = 1.0;
+                    for (int t = 1; t < cap; ++t) {
+                        if (dc > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < dc) break; }
+                        else if (req_spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) req_spec_min_p) break;
+                        ++n_pf;
+                    }
                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
                     auto pf = [&](int32_t tok) {
                         uint32_t rows16[strata::kernels::PLE_N_HEADS];
@@ -23642,7 +23676,7 @@ int main(int argc, char** argv) {
                         strata::spec::WindowRuleIn wr;
                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
-                        wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                        wr.draft_conf = active_draft_conf(); wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
@@ -24073,6 +24107,7 @@ int main(int argc, char** argv) {
                 }
                 if (ko_on)   // the committed tokens in order: the accepted drafts, then the bonus outv[a] (the next window's x)
                     for (int i = merged ? a : 0; i <= a; ++i) ko_state.feed(outv[(size_t) i]);
+                for (int i = merged ? a : 0; i <= a; ++i) draft_in_think = draft_think_step(draft_in_think, outv[(size_t) i], draft_th_start, draft_th_end);
                 std::fflush(stdout);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
@@ -25968,6 +26003,9 @@ int main(int argc, char** argv) {
                                        ko_think_start, ko_think_end, ko_tool_start, ko_tool_end);
             for (const auto t : produced) ko_state.feed((int32_t) t);
         }
+        bool cli_draft_in_think = ko_prompt_in_think(o.tokens.data(), o.tokens.size(), draft_th_start, draft_th_end);
+        for (const auto t : produced) cli_draft_in_think = draft_think_step(cli_draft_in_think, (int32_t) t, draft_th_start, draft_th_end);
+        auto active_draft_conf = [&] { return (cli_draft_in_think && o.draft_conf_think >= 0.0) ? o.draft_conf_think : o.draft_conf; };
         const bool ko_on = ko_state.enabled();
         std::vector<float> ko_rows((size_t) o.spec * 4, 0.0f);
         auto ko_df2_shifts = [&] {
@@ -26011,9 +26049,10 @@ int main(int argc, char** argv) {
                 if (ss.ple.ready() && ss.ple.table != nullptr) {
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
+                    const double dc = active_draft_conf();
                     double chain = 1.0;
                     for (int t = 1; t < cap; ++t) {
-                        if (o.draft_conf > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < o.draft_conf) break; }
+                        if (dc > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < dc) break; }
                         else if (o.spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) o.spec_min_p) break;
                         ++n_pf;
                     }
@@ -26090,7 +26129,7 @@ int main(int argc, char** argv) {
                 strata::spec::WindowRuleIn wr;
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
-                wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                wr.draft_conf = active_draft_conf(); wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
             }
             if (first_window) T = 1;
@@ -26275,6 +26314,7 @@ int main(int argc, char** argv) {
             }
             if (ko_on)   // the committed tokens in order: the accepted drafts, then the bonus outv[a] (the next window's x)
                 for (int i = 0; i <= a; ++i) ko_state.feed(outv[(size_t) i]);
+            for (int i = 0; i <= a; ++i) cli_draft_in_think = draft_think_step(cli_draft_in_think, outv[(size_t) i], draft_th_start, draft_th_end);
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -26340,10 +26380,12 @@ int main(int argc, char** argv) {
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
-        if (o.spec_min_p > 0.0 || o.draft_conf > 0.0 || spec_cost) {   // (any rule that sets the width)
+        if (o.spec_min_p > 0.0 || o.draft_conf > 0.0 || o.draft_conf_think > 0.0 || spec_cost) {   // (any rule that sets the width)
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);
-            std::printf("  (min draft probability %.2f, draft-conf %.2f, cost rule %d)\n", o.spec_min_p, o.draft_conf, spec_cost ? 1 : 0);
+            std::printf("  (min draft probability %.2f, draft-conf %.2f", o.spec_min_p, o.draft_conf);
+            if (o.draft_conf_think >= 0.0) std::printf(", draft-conf-think %.2f", o.draft_conf_think);
+            std::printf(", cost rule %d)\n", spec_cost ? 1 : 0);
         }
         if (ver.spec_windows > 0)   // STRATA_SPEC_PROB: windows judged against the MTP's q lists (only an MTP-drawn window should be)
             std::printf("%-24s %lld windows judged against q lists (source: %s)\n", "probabilistic accept", (long long) ver.spec_windows,

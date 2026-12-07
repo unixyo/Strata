@@ -19,7 +19,7 @@ import setup  # noqa: E402
 import strata_mcp  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve.server import engine_args  # noqa: E402
-from strata_control import tune_apply, user_args  # noqa: E402
+from strata_control import drafting, tune_apply, user_args  # noqa: E402
 from test_setup_golden import PROFILES, install  # noqa: E402
 
 CVEC = ["--control-vector-scaled", "C:/vectors/mine.gguf:1.0", "--control-vector-layer-range", "4", "44",
@@ -51,6 +51,14 @@ class Rule(unittest.TestCase):
         self.assertEqual(user_args.capture({"args": written, "args_written": written, "user_args": ["--spec", "2"]}), ["--spec", "2"])   # user_args stands
         # no copy of what was written: only user_args is known
         self.assertEqual(user_args.capture({"args": CVEC, "user_args": ["--a", "1"]}), ["--a", "1"])
+
+    def test_draft_conf_think_is_the_persons_and_leaves_with_dflash2(self):
+        old = ["--pack", "/p", "--draft-conf-think", "0.2"]
+        # an old config without args_written: kept even where setup names the option
+        self.assertEqual(user_args.dropped_by_setup(old, ["--pack", "/p"], frozenset({"--draft-conf-think"})), ["--draft-conf-think", "0.2"])
+        # DFlash2 -> MTP: it goes with the other DFlash2 options, value and all
+        self.assertEqual(drafting.strip_draft_flags(["--spec", "6", "--draft-conf", "0.5", "--draft-conf-think", "0.2", "--pack", "/p"]),
+                         ["--spec", "6", "--pack", "/p"])
 
 
 class SetupRerun(unittest.TestCase):
