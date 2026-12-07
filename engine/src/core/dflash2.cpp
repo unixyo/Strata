@@ -19,6 +19,7 @@
 #include <exception>
 #include <atomic>
 #include <initializer_list>
+#include <iterator>
 #include <stdexcept>
 
 namespace strata::core {
@@ -57,6 +58,8 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
+    fr(d_ko_shifts_); fr(ko_list_own_);
+    if (h_ko_shifts_) cudaFreeHost(h_ko_shifts_);
     if (cs_) cudaStreamDestroy(cs_);
     if (cs2_) cudaStreamDestroy(cs2_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
@@ -693,7 +696,12 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
         }
         stamp("native_mmvq");
-        df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
+        if (ko_list_mask_dev_ != nullptr && d_ko_shifts_ != nullptr) {
+            copy_i32_from_mapped(reinterpret_cast<int32_t*>(d_ko_shifts_), reinterpret_cast<const int32_t*>(m_ko_shifts_), 4, cs);
+            df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs, ko_list_mask_dev_, d_ko_shifts_, ko_vocab_);
+        } else {
+            df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
+        }
         stamp("df2_topk");
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
         else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
@@ -837,15 +845,75 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     return true;
 }
 
-void Dflash2Drafter::set_max_drafts(int n) {
-    n = std::max(1, std::min(n, (int) kDrafts));
-    if (n == ndraft_) return;
+void Dflash2Drafter::drop_graphs() {
     const OnDevice on_device(device_);
     cudaDeviceSynchronize();
     for (auto& e : exec_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     graph_taps_ = nullptr;
+}
+
+void Dflash2Drafter::set_max_drafts(int n) {
+    n = std::max(1, std::min(n, (int) kDrafts));
+    if (n == ndraft_) return;
+    drop_graphs();
     ndraft_ = n;
+}
+
+bool Dflash2Drafter::set_ko_filter_table(const uint8_t* dev_list_mask, int ko_vocab, std::string& err) {
+    if (device_ < 0) { err = "dflash2: ko_filter before load"; return false; }
+    if (dev_list_mask == nullptr || ko_vocab <= 0) { err = "dflash2: ko_filter without a table"; return false; }
+    const OnDevice on_device(device_);
+    if (h_ko_shifts_ == nullptr && !mapped(4 * sizeof(float), (void**) &h_ko_shifts_, (void**) &m_ko_shifts_)) {
+        (void) cudaGetLastError();
+        if (h_ko_shifts_ != nullptr) cudaFreeHost(h_ko_shifts_);
+        h_ko_shifts_ = m_ko_shifts_ = nullptr;
+        err = "dflash2: ko_filter shift staging does not fit in pinned memory";
+        return false;
+    }
+    if (d_ko_shifts_ == nullptr) {
+        if (cudaMalloc((void**) &d_ko_shifts_, 4 * sizeof(float)) != cudaSuccess || cudaMemset(d_ko_shifts_, 0, 4 * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (d_ko_shifts_ != nullptr) cudaFree(d_ko_shifts_);
+            d_ko_shifts_ = nullptr;
+            err = "dflash2: ko_filter shifts do not fit in VRAM";
+            return false;
+        }
+        vram_ += 4 * sizeof(float);
+    }
+    if (dev_list_mask != ko_list_mask_dev_ || ko_vocab != ko_vocab_) {
+        if (std::any_of(std::begin(exec_), std::end(exec_), [](cudaGraphExec_t e) { return e != nullptr; })) drop_graphs();
+        ko_list_mask_dev_ = dev_list_mask;
+        ko_vocab_ = ko_vocab;
+    }
+    set_ko_shifts4(nullptr);
+    return true;
+}
+
+bool Dflash2Drafter::upload_ko_filter_table(const uint8_t* host_list_mask, int ko_vocab, std::string& err) {
+    if (device_ < 0) { err = "dflash2: ko_filter before load"; return false; }
+    if (host_list_mask == nullptr || ko_vocab <= 0) { err = "dflash2: ko_filter without a table"; return false; }
+    const OnDevice on_device(device_);
+    if (ko_list_own_ == nullptr) {
+        if (cudaMalloc((void**) &ko_list_own_, (size_t) ko_vocab) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ko_list_own_ = nullptr;
+            err = "dflash2: the ko_filter table does not fit in VRAM";
+            return false;
+        }
+        vram_ += (uint64_t) ko_vocab;
+    }
+    if (cudaMemcpy(ko_list_own_, host_list_mask, (size_t) ko_vocab, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "dflash2: the ko_filter table upload failed";
+        return false;
+    }
+    return set_ko_filter_table(ko_list_own_, ko_vocab, err);
+}
+
+void Dflash2Drafter::set_ko_shifts4(const float* shifts4) {
+    if (h_ko_shifts_ == nullptr) return;
+    for (int i = 0; i < 4; ++i) ((volatile float*) h_ko_shifts_)[i] = shifts4 != nullptr ? shifts4[i] : 0.0f;
 }
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {

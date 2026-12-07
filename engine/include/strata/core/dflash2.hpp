@@ -144,6 +144,15 @@ public:
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
+    /// The Korean code-switching filter (core/ko_filter.hpp) on the draft head's top-16: `dev_list_mask` is the verifier's table on this drafter's card
+    /// (`ko_vocab` entries, not owned).  The round graphs copy the shifts set_ko_shifts4 leaves in mapped memory, so a new shift needs no capture.
+    /// Before prepare(); a later call with another table drops the captured graphs.
+    bool set_ko_filter_table(const uint8_t* dev_list_mask, int ko_vocab, std::string& err);
+    /// The same from a host table, copied to this drafter's card (a layer split whose head sits on another card).
+    bool upload_ko_filter_table(const uint8_t* host_list_mask, int ko_vocab, std::string& err);
+    /// The next rounds' shifts [uncond, kor, glue, eng]; null: all 0 (the plain top-16).  Nothing without a table.
+    void set_ko_shifts4(const float* shifts4);
+
     /// The most drafts a window will use (the engine's widest window - 1, 1..kDrafts; default kDrafts).  The head, the top-k and the selector's walk run for that
     /// many rows only: the first `n` drafts and probabilities are bitwise the ones a full block makes (every row is its own column, the walk goes left to right);
     /// draft() returns token 0 with probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
@@ -236,6 +245,13 @@ private:
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
+    const uint8_t* ko_list_mask_dev_ = nullptr;   ///< set_ko_filter_table: the list bits (the verifier's, or ko_list_own_)
+    uint8_t* ko_list_own_ = nullptr;              ///< upload_ko_filter_table's copy
+    int ko_vocab_ = 0;
+    float* d_ko_shifts_ = nullptr;                ///< the round's 4 shifts, copied in the round graph from ...
+    float* h_ko_shifts_ = nullptr;                ///< ... the mapped staging set_ko_shifts4 writes (m_ko_shifts_: its device alias)
+    float* m_ko_shifts_ = nullptr;
+    void drop_graphs();
     cudaGraphExec_t exec_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)

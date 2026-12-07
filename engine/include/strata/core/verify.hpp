@@ -161,10 +161,24 @@ public:
     void set_sampling(const strata::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+        sampling_.ko_list_mask = ko_rows_on_ ? ko_list_mask_dev_ : nullptr;
+        sampling_.ko_row_shifts = ko_rows_on_ ? ko_row_shifts_dev_ : nullptr;
+        sampling_.ko_vocab = ko_rows_on_ ? ko_vocab_ : 0;
         if (next_) next_->set_sampling(sp);
     }
     // One request's fixed vocabulary bias. Empty clears it; copied only when changed, on the final stage's device.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    /// The Korean code-switching filter (core/ko_filter.hpp): the table's list bits (`vocab` bytes), uploaded once to
+    /// the final stage's device.  Each window's per-row shifts come from set_ko_row_shifts.
+    bool set_ko_filter_table(const uint8_t* list_mask, int vocab, std::string& err);
+    /// The next window's shifts, `n_rows` rows of [uncond, kor, glue, eng].  No row or every shift 0: the head samples
+    /// as it would without a table.  The pinned staging is rewritten here, so the window that reads it runs first.
+    bool set_ko_row_shifts(const float* shifts_4n, int n_rows, std::string& err);
+    void clear_ko_row_shifts();
+    /// The uploaded table (DFlash2's top-16 reads the same bytes), its entries and the device it sits on.
+    const uint8_t* ko_list_mask_device() const;
+    int ko_vocab() const;
+    int ko_device() const;
 
     /// The penalty histories for `sampling_.penalty_last_n`: ONE ROW PER WINDOW ROW, T rows of `history_len`
     /// int32 slots at that stride (`strata::kernels::penalty_rows` builds them), most recent token LAST, unused
@@ -640,6 +654,12 @@ private:
 #endif
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+    uint8_t* ko_list_mask_dev_ = nullptr;   ///< set_ko_filter_table: [ko_vocab_] list bits (final stage)
+    float* ko_row_shifts_dev_ = nullptr;    ///< [kVerifyLongT][4] row shifts
+    float* ko_row_shifts_host_ = nullptr;   ///< their pinned staging
+    int ko_vocab_ = 0;
+    bool ko_rows_on_ = false;               ///< the head sampling takes the row shifts
+    bool ko_not_last() const { return le_ >= 0 && g_ != nullptr && le_ < g_->n_layers; }
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows

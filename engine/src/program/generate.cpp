@@ -1,4 +1,5 @@
 #include "strata/core/logit_bias.hpp"
+#include "strata/core/ko_filter.hpp"
 #include "strata/core/tap_plan.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
@@ -1218,6 +1219,11 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// The Korean code-switching filter (strata/core/ko_filter.hpp, tables from tools/build_ko_filter_table.py). Opt-in.
+    std::string ko_filter_table;           ///< --ko-filter-table FILE (KOFT v1)
+    strata::core::KoFilterMode ko_filter = strata::core::KoFilterMode::off;   ///< --ko-filter: what a request without ko_filter= gets
+    float ko_filter_delta = strata::core::kKoDefaultDelta;            ///< --ko-filter-delta F|inf
+    float ko_filter_para_delta = strata::core::kKoDefaultParaDelta;   ///< --ko-filter-para-delta F
 #ifdef STRATA_WITH_LOOP
     /// The looped recurrent-core adapter of Qwen4-35B-A3B (strata/kernels/loop_adapter.hpp). Opt-in.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors, optional sibling .json)
@@ -1401,6 +1407,13 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --ko-filter-table FILE  the Korean code-switching filter's table (KOFT v1, tools/build_ko_filter_table.py):\n"
+                 "                       logit shifts against Chinese characters, kana and stray English inside Korean prose\n"
+                 "                       (opt-in; --serve: GEN ko_filter=off|static|context per request)\n"
+                 "  --ko-filter off|static|context  what a request without its own ko_filter key gets (default off; static =\n"
+                 "                       multi-character ideographs and kana only, context = the two-stage Eke-Hive rules)\n"
+                 "  --ko-filter-delta F  the logit shift (default 5.0; inf bans the unconditional list)\n"
+                 "  --ko-filter-para-delta F  the shift at a paragraph start after Korean prose (default 3.5; 0 = off)\n"
 #ifdef STRATA_WITH_LOOP
                  "  --loop-adapter FILE  Qwen4-35B-A3B looped recurrent-core adapter (.safetensors + optional sibling .json:\n"
                  "                       Sol62-v1, alesha_v3 or the dual-coda file)\n"
@@ -1624,6 +1637,26 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
     }
     if (out.empty()) { err = "token list was empty"; return false; }
     return true;
+}
+
+// --ko-filter-delta / GEN ko_delta (allow_inf: "inf" is a hard ban), --ko-filter-para-delta / GEN ko_para_delta: a shift >= 0
+bool parse_ko_shift(const char* s, bool allow_inf, float& out) {
+    char* e = nullptr;
+    const float v = std::strtof(s, &e);
+    if (e == s || *e != '\0' || std::isnan(v) || v < 0.0f || (std::isinf(v) && !allow_inf)) return false;
+    out = v;
+    return true;
+}
+
+// A prompt ends inside a <think> span when its last <think> has no </think> after it (a template that closes the
+// span for enable_thinking=false, or no <think> at all: outside).
+template <typename Id>
+bool ko_prompt_in_think(const Id* ids, size_t n, int32_t think_start, int32_t think_end) {
+    for (size_t i = n; i-- > 0;) {
+        if (think_end >= 0 && (int64_t) ids[i] == think_end) return false;
+        if (think_start >= 0 && (int64_t) ids[i] == think_start) return true;
+    }
+    return false;
 }
 
 /// The pool's adapter plus the wall-clock it spent, so the report can say how much of the token was the CPU.
@@ -4444,6 +4477,22 @@ int main(int argc, char** argv) {
             if (d == "per-layer") o.cvec_single = -1;
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
+        }
+        else if (a == "--ko-filter-table") o.ko_filter_table = next("--ko-filter-table");
+        else if (a == "--ko-filter") {
+            const std::string m = next("--ko-filter");
+            if (!strata::core::parse_ko_filter_mode(m, o.ko_filter)) {
+                std::fprintf(stderr, "--ko-filter: off, static or context, got '%s'\n", m.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--ko-filter-delta") {
+            const char* v = next("--ko-filter-delta");
+            if (!parse_ko_shift(v, true, o.ko_filter_delta)) { std::fprintf(stderr, "--ko-filter-delta: a number >= 0 or inf, got '%s'\n", v); return 2; }
+        }
+        else if (a == "--ko-filter-para-delta") {
+            const char* v = next("--ko-filter-para-delta");
+            if (!parse_ko_shift(v, false, o.ko_filter_para_delta)) { std::fprintf(stderr, "--ko-filter-para-delta: a number >= 0, got '%s'\n", v); return 2; }
         }
 #ifdef STRATA_WITH_LOOP
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
@@ -8765,6 +8814,46 @@ int main(int argc, char** argv) {
     const strata::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
+    // --ko-filter-table: the Korean code-switching filter's table and the four tokens its state machine watches
+    strata::core::KoFilterTable ko_table;
+    int32_t ko_think_start = -1, ko_think_end = -1, ko_tool_start = -1, ko_tool_end = -1;
+    if (o.ko_filter != strata::core::KoFilterMode::off && o.ko_filter_table.empty()) {
+        std::fprintf(stderr, "strata generate: --ko-filter %s needs --ko-filter-table\n", strata::core::ko_filter_mode_name(o.ko_filter));
+        return 2;
+    }
+    if (!o.ko_filter_table.empty()) {
+        if (!ko_table.load_file(o.ko_filter_table, (int32_t) n_vocab, err)) {
+            std::fprintf(stderr, "strata generate: --ko-filter-table: %s\n", err.c_str());
+            return 2;
+        }
+        std::vector<int32_t> found(4, -1);
+        const char* ids_from = "the Qwen4 IDs";
+#ifdef STRATA_WITH_LOOP
+        if (!o.native_shards.empty()) {
+            int64_t n_seen = 0;
+            std::string verr;
+            if (strata::kernels::loop_gguf_token_ids(o.native_shards.front(), {"<think>", "</think>", "<tool_call>", "</tool_call>"},
+                                                     found, n_seen, verr))
+                ids_from = "the model's vocabulary";
+            else
+                found.assign(4, -1);
+        }
+#endif
+        const bool qwen4_vocab = n_vocab == 248320;   // a vocabulary that does not name them: the Qwen4 IDs
+        auto pick = [&](int k, int32_t qwen4_id) { return found[(size_t) k] >= 0 ? found[(size_t) k] : qwen4_vocab ? qwen4_id : -1; };
+        ko_think_start = pick(0, 248068);
+        ko_think_end = pick(1, 248069);
+        ko_tool_start = pick(2, 248058);
+        ko_tool_end = pick(3, 248059);
+        std::fprintf(stderr, "strata generate: --ko-filter-table %s: %d tokens (uncond %u, kor %u, glue %u, eng %u); <think> %d, </think> %d, "
+                             "<tool_call> %d, </tool_call> %d (%s); requests default to %s, delta %g, paragraph %g\n",
+                     o.ko_filter_table.c_str(), (int) ko_table.vocab_size, ko_table.uncond_count, ko_table.kor_count, ko_table.glue_count,
+                     ko_table.eng_count, (int) ko_think_start, (int) ko_think_end, (int) ko_tool_start, (int) ko_tool_end,
+                     std::find(found.begin(), found.end(), -1) == found.end() ? ids_from : qwen4_vocab ? "the Qwen4 IDs" : "partly unknown",
+                     strata::core::ko_filter_mode_name(o.ko_filter), (double) o.ko_filter_delta, (double) o.ko_filter_para_delta);
+        if (o.batch > 0)
+            std::fprintf(stderr, "strata generate: --ko-filter-table: --batch slot rows decode without the filter (it applies to the solo decode windows)\n");
+    }
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -13890,6 +13979,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
+        if (ko_table.loaded() && !ver.set_ko_filter_table(ko_table.list_mask.data(), ko_table.vocab_size, err)) {
+            std::fprintf(stderr, "strata serve: --ko-filter-table: %s\n", err.c_str());
+            return 1;
+        }
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
@@ -13987,6 +14080,9 @@ int main(int argc, char** argv) {
             if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
             else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
+                     (ko_table.loaded() && !(df2.device() == ver.ko_device()
+                                                 ? df2.set_ko_filter_table(ver.ko_list_mask_device(), ver.ko_vocab(), why_not)
+                                                 : df2.upload_ko_filter_table(ko_table.list_mask.data(), ko_table.vocab_size, why_not))) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
@@ -16728,6 +16824,13 @@ int main(int argc, char** argv) {
                 loop_info_s = lbuf;
             }
 #endif
+            std::string ko_info_s;   // only with a loaded table: the server refuses a request's ko_filter without it
+            if (ko_table.loaded()) {
+                char kbuf[160];
+                std::snprintf(kbuf, sizeof kbuf, " ko_filter=1 ko_filter_mode=%s ko_delta=%g ko_para_delta=%g",
+                              strata::core::ko_filter_mode_name(o.ko_filter), (double) o.ko_filter_delta, (double) o.ko_filter_para_delta);
+                ko_info_s = kbuf;
+            }
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
@@ -16736,9 +16839,9 @@ int main(int argc, char** argv) {
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
                         "tail_role_token=%lld vram_elastic=%d "
 #ifdef STRATA_WITH_LOOP
-                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
+                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s%s engine=" STRATA_VERSION "\n",
 #else
-                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s engine=" STRATA_VERSION "\n",
+                        "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
 #endif
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -16762,9 +16865,10 @@ int main(int argc, char** argv) {
                                        " batch_groups=" + std::to_string(o.batch_groups) +
 #ifdef STRATA_WITH_LOOP
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
-                        loop_info_s.c_str());
+                        loop_info_s.c_str(), ko_info_s.c_str());
 #else
-                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
+                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
+                        ko_info_s.c_str());
 #endif
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
@@ -19478,6 +19582,13 @@ int main(int argc, char** argv) {
             // slot_read=1 (BGEN): the server takes DONE and BADM without a token, so the turn may be read in its slot
             // (STRATA_SLOT_READ, below).  Absent = the admission's first token on the main sessions, as before.
             bool req_slot_read = false;
+            // the Korean filter (--ko-filter-table): ko_filter=off|static|context, ko_delta=F|inf, ko_para_delta=F, and the
+            // prompt's flags ko_kor_prompt=0|1, ko_foreign_start=0|1 (absent: read from the prompt's last turn).  Absent keys
+            // keep the start-up --ko-filter* settings.
+            strata::core::KoFilterMode req_ko_mode = o.ko_filter;
+            float req_ko_delta = o.ko_filter_delta, req_ko_para = o.ko_filter_para_delta;
+            int req_ko_kor = -1, req_ko_foreign = -1;
+            std::string req_ko_bad;   // the first ko_* key that did not parse
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -19538,6 +19649,11 @@ int main(int argc, char** argv) {
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "ko_filter") { if (!strata::core::parse_ko_filter_mode(tok.substr(eq + 1), req_ko_mode) && req_ko_bad.empty()) req_ko_bad = tok; }
+                    else if (key == "ko_delta") { if (!parse_ko_shift(tok.c_str() + eq + 1, true, req_ko_delta) && req_ko_bad.empty()) req_ko_bad = tok; }
+                    else if (key == "ko_para_delta") { if (!parse_ko_shift(tok.c_str() + eq + 1, false, req_ko_para) && req_ko_bad.empty()) req_ko_bad = tok; }
+                    else if (key == "ko_kor_prompt") req_ko_kor = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
+                    else if (key == "ko_foreign_start") req_ko_foreign = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -19580,6 +19696,14 @@ int main(int argc, char** argv) {
                 continue;
             }
 #endif
+            if (!req_ko_bad.empty()) {
+                std::printf("ERR %s: expected ko_filter=off|static|context, ko_delta=F|inf, ko_para_delta=F (F >= 0)\n", req_ko_bad.c_str());
+                continue;
+            }
+            if (req_ko_mode != strata::core::KoFilterMode::off && !ko_table.loaded()) {
+                std::printf("ERR ko_filter: this engine was started without --ko-filter-table\n");
+                continue;
+            }
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
             std::string bias_error;
@@ -22403,6 +22527,28 @@ int main(int argc, char** argv) {
             const size_t DS = (size_t) std::max(S, use_mtp ? mtp.max_t() : 0);
             const size_t WS = (size_t) std::max(S, merge_T);
             std::vector<int32_t> drafts(DS, 0), window(WS), outv(WS);
+            // the Korean filter over this request's decode: its state takes every committed token (never a rejected draft),
+            // each window's rows get the shifts after their inputs (ko_verify_row_shifts), the drafter the state's own
+            strata::core::KoFilterState ko_state;
+            if (req_ko_mode != strata::core::KoFilterMode::off && ko_table.loaded()) {
+                bool ko_kor = req_ko_kor > 0, ko_foreign = req_ko_foreign > 0;
+                if (req_ko_kor < 0 || req_ko_foreign < 0) {
+                    const std::vector<int32_t> ids32(ids.begin(), ids.end());
+                    bool kk = false, kf = false;
+                    strata::core::ko_infer_prompt_flags(ko_table, ids32.data(), ids32.size(), (int32_t) o.turn_token, kk, kf);
+                    if (req_ko_kor < 0) ko_kor = kk;
+                    if (req_ko_foreign < 0) ko_foreign = kf;
+                }
+                ko_state.reset_for_request(req_ko_mode, &ko_table, req_ko_delta, req_ko_para, ko_kor, ko_foreign,
+                                           ko_prompt_in_think(ids.data(), ids.size(), ko_think_start, ko_think_end),
+                                           ko_think_start, ko_think_end, ko_tool_start, ko_tool_end);
+            }
+            const bool ko_on = ko_state.enabled();
+            std::vector<float> ko_rows(WS * 4, 0.0f);
+            ver.clear_ko_row_shifts();
+#if defined(STRATA_HAVE_DFLASH2)
+            df2.set_ko_shifts4(nullptr);
+#endif
             std::vector<float> dprob(DS, 0.0f);
             std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
             // STRATA_SPEC_TRACE=<file> in serve (bench only, off by default): per round "R p T a sfx ms k match | probs | drafts | lookup draft | committed tokens"
@@ -22562,7 +22708,8 @@ int main(int argc, char** argv) {
             const bool pl_want = pipe && pl_pw >= 2 && pl_snap_ok;
             const char* pl_serial = !pl_want ? nullptr
                                   : hist_n > 0 ? "repetition penalties (penalty_last_n)"
-                                  : mtp.coupled() ? "coupled draft sampling" : nullptr;
+                                  : mtp.coupled() ? "coupled draft sampling"
+                                  : ko_on ? "the Korean filter (ko_filter)" : nullptr;
             if (pl_serial != nullptr) {   // said once per reason
                 static std::set<std::string> said;
                 if (said.insert(pl_serial).second)
@@ -23377,6 +23524,13 @@ int main(int argc, char** argv) {
             int dfr_n = 0;
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
+            // the drafter's top-16 takes the filter's shifts after the committed tokens (fixed graph pointers: no capture)
+            auto ko_df2_shifts = [&] {
+                if (!ko_on) return;
+                float s4[4];
+                ko_state.write_shifts4(s4);
+                df2.set_ko_shifts4(s4);
+            };
             // a long suffix match: the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp skip_draft_for_lookup)
             auto defer_df2 = [&](int a_) -> bool {
                 if (o.suffix_draft <= 0 || df2_skip_min <= 0 || !req_df2) return false;
@@ -23390,6 +23544,7 @@ int main(int argc, char** argv) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
                 const float* tp = df2_win_taps(a_ + 1, err);
+                ko_df2_shifts();
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
@@ -23437,6 +23592,7 @@ int main(int argc, char** argv) {
                     } else {
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
+                        ko_df2_shifts();
                         if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
@@ -23744,6 +23900,15 @@ int main(int argc, char** argv) {
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+                if (ko_on) {   // row i follows window[0..i] (x was fed when it was committed); a merged window's prompt rows are not shifted
+                    if (merged) {
+                        std::fill(ko_rows.begin(), ko_rows.begin() + (std::ptrdiff_t) (T - 1) * 4, 0.0f);
+                        ko_state.write_shifts4(ko_rows.data() + (size_t) (T - 1) * 4);
+                    } else {
+                        strata::core::ko_verify_row_shifts(ko_state, window.data(), T, ko_rows.data());
+                    }
+                    if (!ver.set_ko_row_shifts(ko_rows.data(), T, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                }
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
@@ -23883,6 +24048,8 @@ int main(int argc, char** argv) {
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 }
+                if (ko_on)   // the committed tokens in order: the accepted drafts, then the bonus outv[a] (the next window's x)
+                    for (int i = merged ? a : 0; i <= a; ++i) ko_state.feed(outv[(size_t) i]);
                 std::fflush(stdout);
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
@@ -23996,6 +24163,12 @@ int main(int argc, char** argv) {
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
                 p += a + 1;
+            }
+            if (ko_on) {   // the next request starts without the filter's shifts
+                ver.clear_ko_row_shifts();
+#if defined(STRATA_HAVE_DFLASH2)
+                df2.set_ko_shifts4(nullptr);
+#endif
             }
             // GEN hold=N:ID reached (ID not emitted): the server wraps up the thinking or asks for more
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
@@ -25309,6 +25482,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (ko_table.loaded() && !ver.set_ko_filter_table(ko_table.list_mask.data(), ko_table.vocab_size, err)) {
+            std::fprintf(stderr, "strata generate: --ko-filter-table: %s\n", err.c_str());
+            return 1;
+        }
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && !ver.tapping()) {
             std::fprintf(stderr, "strata generate: --draft dflash2: the verifier keeps no taps here; the MTP drafts instead\n");
@@ -25320,6 +25497,12 @@ int main(int argc, char** argv) {
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
             use_df2 = false;
+        }
+        if (use_df2 && ko_table.loaded() &&
+            !(df2.device() == ver.ko_device() ? df2.set_ko_filter_table(ver.ko_list_mask_device(), ver.ko_vocab(), err)
+                                              : df2.upload_ko_filter_table(ko_table.list_mask.data(), ko_table.vocab_size, err))) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: --ko-filter-table: %s\n", err.c_str());
+            return 1;
         }
         if (use_df2) df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
         if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
@@ -25751,6 +25934,27 @@ int main(int argc, char** argv) {
                 }
             }).detach();
         }
+        // --ko-filter: the Korean filter over this run; the prompt's last turn gives its flags, the tokens already produced are fed
+        strata::core::KoFilterState ko_state;
+        if (o.ko_filter != strata::core::KoFilterMode::off && ko_table.loaded()) {
+            const std::vector<int32_t> p32(o.tokens.begin(), o.tokens.end());
+            bool ko_kor = false, ko_foreign = false;
+            strata::core::ko_infer_prompt_flags(ko_table, p32.data(), p32.size(), (int32_t) o.turn_token, ko_kor, ko_foreign);
+            ko_state.reset_for_request(o.ko_filter, &ko_table, o.ko_filter_delta, o.ko_filter_para_delta, ko_kor, ko_foreign,
+                                       ko_prompt_in_think(o.tokens.data(), o.tokens.size(), ko_think_start, ko_think_end),
+                                       ko_think_start, ko_think_end, ko_tool_start, ko_tool_end);
+            for (const auto t : produced) ko_state.feed((int32_t) t);
+        }
+        const bool ko_on = ko_state.enabled();
+        std::vector<float> ko_rows((size_t) o.spec * 4, 0.0f);
+        auto ko_df2_shifts = [&] {
+#if defined(STRATA_HAVE_DFLASH2)
+            if (!ko_on) return;
+            float s4[4];
+            ko_state.write_shifts4(s4);
+            df2.set_ko_shifts4(s4);
+#endif
+        };
         // DFlash2 with a long suffix match: the draft of the next round is deferred (spec/window_rule.hpp)
 #if defined(STRATA_GPU_METAL)
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
@@ -25776,6 +25980,7 @@ int main(int argc, char** argv) {
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
+                ko_df2_shifts();
                 if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
@@ -25834,6 +26039,7 @@ int main(int argc, char** argv) {
                 } else {
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
+                    ko_df2_shifts();
                     if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
                     for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 }
@@ -25954,6 +26160,10 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
+            if (ko_on) {   // row i follows window[0..i] (x was fed when it was committed)
+                strata::core::ko_verify_row_shifts(ko_state, window.data(), T, ko_rows.data());
+                if (!ver.set_ko_row_shifts(ko_rows.data(), T, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+            }
             if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
@@ -26040,6 +26250,8 @@ int main(int argc, char** argv) {
                 eos = o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
             }
+            if (ko_on)   // the committed tokens in order: the accepted drafts, then the bonus outv[a] (the next window's x)
+                for (int i = 0; i <= a; ++i) ko_state.feed(outv[(size_t) i]);
             if (eos) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

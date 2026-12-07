@@ -16,6 +16,7 @@ from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import hipblaslt_tuning
 
+from serve import ko_filter
 from serve.server_parts.base import LOOPBACK_NAMES
 
 
@@ -641,6 +642,7 @@ def check_request_sampling(req) -> None:
         value = (req or {}).get(key)
         if value is not None and not isinstance(value, bool):
             raise ValueError(f"{key}: true or false")
+    ko_filter.requested(req)     # ko_filter / hanja_* / ko_filter_delta / ko_filter_para_delta (the engine's side: ko_filter.resolve)
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none

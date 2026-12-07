@@ -870,6 +870,9 @@ Verifier::~Verifier() {
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
+    if (ko_list_mask_dev_) cudaFree(ko_list_mask_dev_);
+    if (ko_row_shifts_dev_) cudaFree(ko_row_shifts_dev_);
+    if (ko_row_shifts_host_) cudaFreeHost(ko_row_shifts_host_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
     if (cs_ && cs_ != ext_stream_) cudaStreamDestroy(cs_);   // set_stream: the stage's stream, shared, not ours
@@ -1036,6 +1039,93 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
     return true;
 }
+
+bool Verifier::set_ko_filter_table(const uint8_t* list_mask, int vocab, std::string& err) {
+    if (next_ && !next_->set_ko_filter_table(list_mask, vocab, err)) return false;
+    if (ko_not_last()) return true;
+#if defined(STRATA_GPU_METAL)
+    (void) list_mask;
+    (void) vocab;
+    err = "ko_filter: not supported on Metal";
+    return false;
+#else
+    if (list_mask == nullptr || vocab <= 0 || (int64_t) vocab > n_vocab_) { err = "ko_filter: table vocabulary size mismatch"; return false; }
+    const OnDevice on_device(device_);
+    const size_t rows_bytes = (size_t) strata::kernels::kVerifyLongT * 4 * sizeof(float);
+    clear_ko_row_shifts();
+    if (ko_list_mask_dev_ != nullptr && ko_vocab_ != vocab) {
+        cudaFree(ko_list_mask_dev_);
+        ko_list_mask_dev_ = nullptr;
+        ko_vocab_ = 0;
+    }
+    auto fail = [&](const char* what) {
+        (void) cudaGetLastError();
+        err = std::string("ko_filter: ") + what;
+        return false;
+    };
+    if (ko_list_mask_dev_ == nullptr && cudaMalloc((void**) &ko_list_mask_dev_, (size_t) vocab) != cudaSuccess) {
+        ko_list_mask_dev_ = nullptr;
+        return fail("cannot allocate the table");
+    }
+    if (ko_row_shifts_dev_ == nullptr && cudaMalloc((void**) &ko_row_shifts_dev_, rows_bytes) != cudaSuccess) {
+        ko_row_shifts_dev_ = nullptr;
+        return fail("cannot allocate the row shifts");
+    }
+    if (ko_row_shifts_host_ == nullptr && cudaHostAlloc((void**) &ko_row_shifts_host_, rows_bytes, cudaHostAllocDefault) != cudaSuccess) {
+        ko_row_shifts_host_ = nullptr;
+        return fail("cannot allocate the row shifts' staging");
+    }
+    if (cudaMemcpy(ko_list_mask_dev_, list_mask, (size_t) vocab, cudaMemcpyHostToDevice) != cudaSuccess) return fail("cannot upload the table");
+    ko_vocab_ = vocab;
+    return true;
+#endif
+}
+
+bool Verifier::set_ko_row_shifts(const float* shifts_4n, int n_rows, std::string& err) {
+    if (next_ && !next_->set_ko_row_shifts(shifts_4n, n_rows, err)) return false;
+    if (ko_not_last()) return true;
+    bool any = false;
+    if (shifts_4n != nullptr)
+        for (int i = 0; i < 4 * n_rows && !any; ++i) any = shifts_4n[i] > 0.0f;
+    if (!any) {
+        clear_ko_row_shifts();
+        return true;
+    }
+    if (ko_list_mask_dev_ == nullptr || ko_row_shifts_dev_ == nullptr || ko_row_shifts_host_ == nullptr) {
+        err = "ko_filter: the verifier has no table";
+        return false;
+    }
+    if (n_rows > strata::kernels::kVerifyLongT) { err = "ko_filter: more row shifts than a window holds"; return false; }
+    const OnDevice on_device(device_);
+    const size_t bytes = (size_t) n_rows * 4 * sizeof(float);
+    std::memcpy(ko_row_shifts_host_, shifts_4n, bytes);
+    if (cudaMemcpyAsync(ko_row_shifts_dev_, ko_row_shifts_host_, bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "ko_filter: the row shifts' upload failed";
+        return false;
+    }
+    ko_rows_on_ = true;
+    sampling_.ko_list_mask = ko_list_mask_dev_;
+    sampling_.ko_row_shifts = ko_row_shifts_dev_;
+    sampling_.ko_vocab = ko_vocab_;
+    return true;
+}
+
+void Verifier::clear_ko_row_shifts() {
+    if (next_) next_->clear_ko_row_shifts();
+    ko_rows_on_ = false;
+    sampling_.ko_list_mask = nullptr;
+    sampling_.ko_row_shifts = nullptr;
+    sampling_.ko_vocab = 0;
+}
+
+const uint8_t* Verifier::ko_list_mask_device() const {
+    return next_ != nullptr && ko_not_last() ? next_->ko_list_mask_device() : ko_list_mask_dev_;
+}
+
+int Verifier::ko_vocab() const { return next_ != nullptr && ko_not_last() ? next_->ko_vocab() : ko_vocab_; }
+
+int Verifier::ko_device() const { return next_ != nullptr && ko_not_last() ? next_->ko_device() : device_; }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
@@ -5004,7 +5094,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || sampling_.ko_row_shifts != nullptr)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
         SamplerParams sp = sampling_;
@@ -7073,7 +7163,7 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || sampling_.ko_row_shifts != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) last_pos0_;

@@ -358,6 +358,7 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import ko_filter as ko_api  # noqa: E402
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -1617,6 +1618,18 @@ class StrataEngine:
         lto = sampling.get("loop_think_only")
         if not split and isinstance(lto, bool):
             keys += f" loop_think_only={1 if lto else 0}"
+        # the Korean code-switching filter (serve/ko_filter.py resolves the request's fields into ko_api.KEY; absent = no key, the
+        # engine's start-up --ko-filter).  Not for the split engine, which has no filter: a request that turns it on there is a 400.
+        ko = sampling.get(ko_api.KEY)
+        if not split and isinstance(ko, dict) and ko.get("mode") in ko_api.MODES:
+            keys += f" ko_filter={ko['mode']}"
+            if ko["mode"] != "off":
+                keys += f" ko_kor_prompt={1 if ko.get('kor_prompt') else 0}"
+                keys += f" ko_foreign_start={1 if ko.get('foreign_start') else 0}"
+                if isinstance(ko.get("delta"), float):
+                    keys += f" ko_delta={ko_api.shift_text(ko['delta'])}"
+                if isinstance(ko.get("para_delta"), float):
+                    keys += f" ko_para_delta={ko_api.shift_text(ko['para_delta'])}"
         # Hy4-Flash (serve/hy4_kind.py): its pictures are files the engine reads and encodes itself, one `image=<path>` key each, in prompt order (spaces and % in a path as %20 and %25)
         for p in sampling.get("strata_hy4_images") or []:
             keys += " image=" + hy4_kind.encode_path(p)
@@ -8874,6 +8887,7 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+            ko_api.resolve(req, svc.engine, messages, req.get("response_format"))   # ... and a Korean filter the engine cannot run
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
@@ -9121,6 +9135,7 @@ def make_handler(svc: Service):
             svc.load()
             try:
                 svc.validate_loop_request(req)
+                ko_api.resolve(req, svc.engine, messages, responses_api.text_format(req))
             except ValueError as e:
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
@@ -9181,6 +9196,7 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+            ko_api.resolve(req, svc.engine, messages)         # ... and a Korean filter the engine cannot run
             cancel = threading.Event()
             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
             try:
