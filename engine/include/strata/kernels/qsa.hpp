@@ -91,7 +91,13 @@
 
 #include "strata/core/geometry.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 
 namespace strata::kernels {
 
@@ -395,5 +401,220 @@ struct KvHostPools;   // kv_stream.hpp
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                     const KvHostPools* host = nullptr);
+
+// ---- Per-QSA-slot selective idx_top_k override (STRATA_QSA_SLOT_TOPK / STRATA_QSA_TOPK_AT / GEN qsa_slot_topk=) ----
+// Syntax: comma-separated entries of:
+//   - "off" / ""          : reset to default top_k
+//   - "cap:K"             : reserve buffer capacity up to K (allows zero-restart per-request probes)
+//   - "all:K"             : set every slot 0..kQsaMaxSlots-1 to K
+//   - "p1:K"              : set Pass-1 core slots 10..13 to K (Sol62/dual-coda T=2)
+//   - "lo-hi:K" / "qi:K"  : set slot range [lo..hi] or single slot qi to K
+// Constraint: 256 <= K <= 16384 and K % 4 == 0.
+constexpr int kQsaMaxSlots = 64;
+constexpr int64_t kQsaMinTopK = 256;
+constexpr int64_t kQsaMaxTopK = 16384;
+
+struct QsaSlotTopkConfig {
+    std::array<int32_t, kQsaMaxSlots> slot{};   // 0 = use model default idx_top_k
+    int32_t cap = 0;                            // explicit cap:K reservation (0 = none)
+    bool dynamic = false;                       // true if cap:K was set (requests may switch slots without recapture)
+    bool any = false;                           // true if any slot or cap was configured
+};
+
+inline bool qsa_slot_topk_parse(const std::string& spec, QsaSlotTopkConfig& out, std::string& err, bool allow_cap = true) {
+    out = QsaSlotTopkConfig{};
+    auto trim = [](std::string s) {
+        size_t a = 0, b = s.size();
+        while (a < b && std::isspace((unsigned char) s[a])) ++a;
+        while (b > a && std::isspace((unsigned char) s[b - 1])) --b;
+        return s.substr(a, b - a);
+    };
+    const std::string whole = trim(spec);
+    if (whole.empty() || whole == "off" || whole == "none" || whole == "0") return true;
+    auto parse_int = [](const std::string& s, int& v) -> bool {
+        if (s.empty()) return false;
+        char* end = nullptr;
+        long x = std::strtol(s.c_str(), &end, 10);
+        if (end == s.c_str() || *end != '\0' || x < 0 || x > 1000000L) return false;
+        v = (int) x;
+        return true;
+    };
+    size_t pos = 0;
+    while (pos <= whole.size()) {
+        size_t comma = whole.find(',', pos);
+        if (comma == std::string::npos) comma = whole.size();
+        const std::string item = trim(whole.substr(pos, comma - pos));
+        pos = comma + 1;
+        if (item.empty()) continue;
+        const size_t colon = item.find(':');
+        if (colon == std::string::npos) {
+            err = "qsa_slot_topk: expected key:K, got '" + item + "'";
+            return false;
+        }
+        const std::string lhs = trim(item.substr(0, colon));
+        const std::string rhs = trim(item.substr(colon + 1));
+        int k = 0;
+        if (!parse_int(rhs, k) || k < kQsaMinTopK || k > kQsaMaxTopK || (k % 4) != 0) {
+            err = "qsa_slot_topk: K must be a multiple of 4 in [256, 16384], got '" + rhs + "'";
+            return false;
+        }
+        if (lhs == "cap") {
+            if (!allow_cap) {
+                err = "qsa_slot_topk: cap:K is only valid at engine startup (STRATA_QSA_SLOT_TOPK)";
+                return false;
+            }
+            out.cap = std::max<int32_t>(out.cap, k);
+            out.dynamic = true;
+            out.any = true;
+        } else if (lhs == "all") {
+            out.slot.fill(k);
+            out.any = true;
+        } else if (lhs == "p1") {
+            for (int qi = 10; qi <= 13; ++qi) out.slot[(size_t) qi] = k;
+            out.any = true;
+        } else {
+            const size_t dash = lhs.find('-');
+            int lo = 0, hi = 0;
+            if (dash != std::string::npos) {
+                if (!parse_int(trim(lhs.substr(0, dash)), lo) || !parse_int(trim(lhs.substr(dash + 1)), hi) ||
+                    lo > hi || hi >= kQsaMaxSlots) {
+                    err = "qsa_slot_topk: invalid slot range '" + lhs + "'";
+                    return false;
+                }
+            } else {
+                if (!parse_int(lhs, lo) || lo >= kQsaMaxSlots) {
+                    err = "qsa_slot_topk: invalid slot '" + lhs + "'";
+                    return false;
+                }
+                hi = lo;
+            }
+            for (int qi = lo; qi <= hi; ++qi) out.slot[(size_t) qi] = k;
+            out.any = true;
+        }
+    }
+    return true;
+}
+
+struct QsaSlotTopkRuntime {
+    QsaSlotTopkConfig env_cfg{};
+    QsaSlotTopkConfig req_cfg{};
+    bool req_active = false;
+    int64_t topk_at = 0;
+    std::string env_error;
+
+    QsaSlotTopkRuntime() {
+        if (const char* v = std::getenv("STRATA_QSA_SLOT_TOPK"); v != nullptr && v[0] != '\0') {
+            std::string e;
+            if (!qsa_slot_topk_parse(v, env_cfg, e, /*allow_cap=*/true)) {
+                env_error = e;
+                env_cfg = QsaSlotTopkConfig{};
+            }
+        }
+        if (const char* a = std::getenv("STRATA_QSA_TOPK_AT"); a != nullptr && a[0] != '\0') {
+            const long long x = std::atoll(a);
+            if (x > 0) topk_at = (int64_t) x;
+        }
+    }
+};
+
+inline QsaSlotTopkRuntime& qsa_slot_topk_runtime() {
+    static QsaSlotTopkRuntime rt;
+    return rt;
+}
+
+inline int64_t qsa_slot_topk_at() { return qsa_slot_topk_runtime().topk_at; }
+
+inline bool qsa_slot_topk_dynamic() { return qsa_slot_topk_runtime().env_cfg.dynamic; }
+
+inline bool qsa_slot_topk_configured() {
+    const auto& rt = qsa_slot_topk_runtime();
+    return rt.env_cfg.any || rt.req_active;
+}
+
+inline int64_t qsa_max_slot_top_k(int64_t default_top_k) {
+    const auto& cfg = qsa_slot_topk_runtime().env_cfg;
+    int64_t mx = default_top_k;
+    if (cfg.cap > mx) mx = cfg.cap;
+    for (int32_t v : cfg.slot) if (v > mx) mx = v;
+    return mx;
+}
+
+inline int64_t qsa_slot_top_k(int64_t qi, int64_t default_top_k, int64_t n_kv = -1) {
+    const auto& rt = qsa_slot_topk_runtime();
+    if (n_kv >= 0 && rt.topk_at > 0 && n_kv < rt.topk_at) return default_top_k;
+    if (qi < 0 || qi >= kQsaMaxSlots) return default_top_k;
+    const auto& cfg = rt.req_active ? rt.req_cfg : rt.env_cfg;
+    const int32_t v = cfg.slot[(size_t) qi];
+    return v > 0 ? (int64_t) v : default_top_k;
+}
+
+inline QsaShapes qsa_shapes_max_slot(const QsaShapes& base) {
+    QsaShapes s = base;
+    s.idx_top_k = qsa_max_slot_top_k(base.idx_top_k);
+    return s;
+}
+
+inline QsaShapes qsa_shapes_for_slot(const QsaShapes& base, int64_t qi, int64_t n_kv = -1) {
+    QsaShapes s = base;
+    s.idx_top_k = qsa_slot_top_k(qi, base.idx_top_k, n_kv);
+    return s;
+}
+
+inline bool qsa_slot_topk_set_override(const std::string& spec, int64_t default_top_k, std::string& err) {
+    auto& rt = qsa_slot_topk_runtime();
+    QsaSlotTopkConfig parsed;
+    if (!qsa_slot_topk_parse(spec, parsed, err, /*allow_cap=*/false)) return false;
+    const int64_t cap_limit = qsa_max_slot_top_k(default_top_k);
+    for (int qi = 0; qi < kQsaMaxSlots; ++qi) {
+        if (parsed.slot[(size_t) qi] > cap_limit) {
+            err = "qsa_slot_topk: slot " + std::to_string(qi) + " top_k=" + std::to_string(parsed.slot[(size_t) qi]) +
+                  " exceeds reserved cap " + std::to_string((long long) cap_limit) +
+                  " (start with STRATA_QSA_SLOT_TOPK=cap:" + std::to_string(parsed.slot[(size_t) qi]) + ")";
+            return false;
+        }
+    }
+    if (!rt.env_cfg.dynamic) {
+        // Without cap:K, graphs captured fixed per-slot cap_qi; reject overrides that widen a slot beyond its startup cap.
+        for (int qi = 0; qi < kQsaMaxSlots; ++qi) {
+            const int64_t start_k = rt.env_cfg.slot[(size_t) qi] > 0 ? rt.env_cfg.slot[(size_t) qi] : default_top_k;
+            const int64_t req_k = parsed.slot[(size_t) qi] > 0 ? parsed.slot[(size_t) qi] : default_top_k;
+            if (req_k > start_k) {
+                err = "qsa_slot_topk: slot " + std::to_string(qi) + " exceeds startup slot cap " +
+                      std::to_string((long long) start_k) + " (start with STRATA_QSA_SLOT_TOPK=cap:" +
+                      std::to_string((long long) req_k) + " for per-request overrides)";
+                return false;
+            }
+        }
+    }
+    rt.req_cfg = parsed;
+    rt.req_active = true;
+    return true;
+}
+
+inline void qsa_slot_topk_clear_override() {
+    auto& rt = qsa_slot_topk_runtime();
+    rt.req_active = false;
+    rt.req_cfg = QsaSlotTopkConfig{};
+}
+
+// 64-bit FNV-1a hash of the active per-slot top-k table (0 when every slot equals default_top_k, so default cache keys stay unchanged).
+inline uint64_t qsa_slot_topk_cache_hash(int64_t default_top_k) {
+    const auto& rt = qsa_slot_topk_runtime();
+    const auto& cfg = rt.req_active ? rt.req_cfg : rt.env_cfg;
+    bool differs = false;
+    for (int qi = 0; qi < kQsaMaxSlots; ++qi) {
+        const int64_t v = cfg.slot[(size_t) qi] > 0 ? cfg.slot[(size_t) qi] : default_top_k;
+        if (v != default_top_k) { differs = true; break; }
+    }
+    if (!differs) return 0ull;
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t x) { h ^= x; h *= 1099511628211ull; };
+    mix((uint64_t) rt.topk_at);
+    for (int qi = 0; qi < kQsaMaxSlots; ++qi) {
+        const int64_t v = cfg.slot[(size_t) qi] > 0 ? cfg.slot[(size_t) qi] : default_top_k;
+        mix(((uint64_t) qi << 32) | (uint64_t) (uint32_t) v);
+    }
+    return h ? h : 1ull;
+}
 
 }  // namespace strata::kernels

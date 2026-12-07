@@ -1210,9 +1210,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     n_vocab_ = wo->ne1;
 
     const strata::kernels::QsaShapes s = shapes_of(g);
-    cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    const strata::kernels::QsaShapes s_max = strata::kernels::qsa_shapes_max_slot(s);
+    cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s_max);
     max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
+    attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s_max);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
@@ -1230,9 +1231,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
+    step_slots_ = std::max<int>(1, (int) nQ);
+    const uint64_t step_words = (uint64_t) step_slots_ * T * strata::kernels::kStepCount;
+
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
-              mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
+              mapped(step_words * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
@@ -1399,7 +1403,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
-        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
+        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(step_words);
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
 #ifdef STRATA_WITH_LOOP
@@ -2017,7 +2021,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         in_s = df_side_[1];
         inputs_pending = true;
     }
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
+    copy_i32_from_mapped(step_, m_step_, (int64_t) step_slots_ * (int64_t) MT * kStepCount, in_s);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
@@ -2577,6 +2581,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     norm_rope_on(data, norm, rows, cols, pos, cs);
                 };
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
+                const int32_t* step_qi = step_ + (size_t) (qi < step_slots_ ? qi : 0) * MT * kStepCount;
+                const strata::kernels::QsaShapes s_qi = strata::kernels::qsa_shapes_for_slot(s, qi);
+                const int64_t cap_qi = strata::kernels::qsa_slot_topk_dynamic()
+                                           ? cap_
+                                           : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s_qi);
+                const int64_t attn_scratch_qi = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_qi, s_qi);
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
                 // window's rows each - row-wise identical arithmetic (STRATA_DEC_BATCH=0: token by token)
                 // STRATA_DF_QB_Q4 (default on since 0.1.45; STRATA_DF_QB_Q4=0 gives the old token-by-token path): a Q4_0 KV cache
@@ -2801,20 +2811,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
-                        qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
-                                              max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
-                        qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
-                                            cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
+                        qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_qi + tb * kStepCount, n,
+                                              max_blocks_, s_qi, scores_ + (size_t) tb * max_blocks_, ns, -1);
+                        qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_qi + tb * kStepCount, n, max_blocks_,
+                                            cap_qi, s_qi, sel_ + (size_t) tb * cap_qi, ns, -1, topk_scratch_);
                         return;
                     }
-                    qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
-                                     s, scores_ + (size_t) tb * max_blocks_, ns);
+                    qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_qi + tb * kStepCount, n, max_blocks_,
+                                     s_qi, scores_ + (size_t) tb * max_blocks_, ns);
                     if (gvar_ & kVarShortTopk)   // STRATA_SELECT_SHORT: every row within kTopkRegBlocks (set_variant)
-                        qsa_block_topk_short(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
-                                             cap_, s, sel_ + (size_t) tb * cap_, ns);
+                        qsa_block_topk_short(scores_ + (size_t) tb * max_blocks_, step_qi + tb * kStepCount, n, max_blocks_,
+                                             cap_qi, s_qi, sel_ + (size_t) tb * cap_qi, ns);
                     else
-                        qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
-                                       sel_ + (size_t) tb * cap_, ns);
+                        qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_qi + tb * kStepCount, n, max_blocks_, cap_qi, s_qi,
+                                       sel_ + (size_t) tb * cap_qi, ns);
                 };
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
@@ -3127,22 +3137,31 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 11, grp);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph); an identity-resident
-                // window (STRATA_KV_SHORT_FAST, set_variant) has every block it can name in its slot already
-                if (!(gvar_ & kVarShortKv))
-                    qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, n, cap_, cs);
-                stamp(l, 12, grp);
+                // window (STRATA_KV_SHORT_FAST, set_variant) has every block it can name in its slot already.
+                // When expanded per-slot top_k makes n * max_pages_per_q exceed st.n_slots (e.g. T=16, top_k=4096,
+                // --kv-resident 40960 -> n_slots=10240), split resolve+attend into sub-batches of sub_max rows so
+                // kv_stream_resolve never drops pages (silent drop = 0; for T <= 8 this runs 1 iteration, identical graph).
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
-                // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
-                                                          step_ + tb * kStepCount, cap_, s,
-                                                          attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                                          (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
-                {
-                strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
-                qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, cap_,
-                                      s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                const int64_t max_pages_qi = (cap_qi + s_qi.page_size - 1) / s_qi.page_size + 1;
+                const int sub_max = (st.kv_mode == 1 && !(gvar_ & kVarShortKv) && st.n_slots > 0 && max_pages_qi > 0)
+                                        ? std::max<int>(1, (int) (st.n_slots / max_pages_qi))
+                                        : n;
+                for (int off = 0; off < n; off += sub_max) {
+                    const int m = std::min(sub_max, n - off);
+                    const int t0 = tb + off;
+                    if (!(gvar_ & kVarShortKv))
+                        qsa_kv_resolve(st, *g_, sel_ + (size_t) t0 * cap_qi, step_qi + t0 * kStepCount, m, cap_qi, cs);
+                    if (off == 0) stamp(l, 12, grp);
+                    if (!(split_attn && qsa_decode_attn_split(qcur_ + t0 * NH * HD, pools, sel_ + (size_t) t0 * cap_qi,
+                                                              step_qi + t0 * kStepCount, cap_qi, s_qi,
+                                                              attn_scratch_ + (size_t) t0 * attn_scratch_qi,
+                                                              (uint64_t) m * (uint64_t) attn_scratch_qi, attn_ + t0 * NH * HD, m, cs))) {
+                        strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
+                        qsa_decode_attn_batch(qcur_ + t0 * NH * HD, pools, sel_ + (size_t) t0 * cap_qi, step_qi + t0 * kStepCount, cap_qi,
+                                              s_qi, attn_scratch_ + (size_t) t0 * attn_scratch_qi, attn_ + t0 * NH * HD, m, cs);
+                    }
                 }
                 }
                 stamp(l, 13, grp);
@@ -4378,7 +4397,10 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
-        qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
+        for (int qi = 0; qi < step_slots_; ++qi) {
+            const QsaShapes s_qi = qsa_shapes_for_slot(s, qi, pos0 + t + 1);
+            qsa_step_fill(h_step_ + ((size_t) qi * max_t_ + t) * kStepCount, pos0 + t, s_qi);
+        }
         const int32_t pos_t = (int32_t) (pos0 + t);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
@@ -6309,7 +6331,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
-        qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
+        for (int qi = 0; qi < step_slots_; ++qi) {
+            const QsaShapes s_qi = qsa_shapes_for_slot(s, qi, pos[t] + 1);
+            qsa_step_fill(h_step_ + ((size_t) qi * max_t_ + t) * kStepCount, pos[t], s_qi);
+        }
         (void) kv_short_window(*slots_[(size_t) rows[t]], pos[t] + 1);   // the batch graph's resolve may then evict
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;

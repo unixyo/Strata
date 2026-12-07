@@ -819,7 +819,7 @@ private:
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
-    int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
+    int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // step_slots_ * max_t_ * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
@@ -941,6 +941,7 @@ private:
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    int step_slots_ = 1;
 };
 
 }  // namespace strata::core

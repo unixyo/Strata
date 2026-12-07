@@ -58724,6 +58724,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_SLOT_TOPK",
+   "backends": [
+    "cuda",
+    "hip",
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/qsa.hpp",
+     "line": 484,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-07",
+   "since": "v0.2.21",
+   "last_commit": "HEAD",
+   "last_date": "2026-12-07",
+   "status": "research",
+   "owner": "kernels/qsa",
+   "note": "[rdna2-track1] Per-QSA-slot selective idx_top_k budget (cap:K, all:K, p1:K, lo-hi:K, qi:K; K multiple of 4 in [256,16384]).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_SPLIT_ATTN",
    "backends": [
     "cuda-hip"
@@ -58801,6 +58836,41 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_TOPK_AT",
+   "backends": [
+    "cuda",
+    "hip",
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/kernels/qsa.hpp",
+     "line": 491,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "0",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "HEAD",
+   "first_date": "2026-12-07",
+   "since": "v0.2.21",
+   "last_commit": "HEAD",
+   "last_date": "2026-12-07",
+   "status": "research",
+   "owner": "kernels/qsa",
+   "note": "[rdna2-track1] Minimum KV length (cells) before STRATA_QSA_SLOT_TOPK activates (0 = always).",
    "retire_after": "",
    "retired_in": ""
   },

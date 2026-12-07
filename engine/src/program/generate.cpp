@@ -8147,6 +8147,14 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: STRATA_ROPE_TABLE_LAZY=1: the RoPE cos/sin table is not allocated "
                                      "(%.1f MiB saved): the native rope and QSA indexer kernels compute their angles\n",
                              (double) ((uint64_t) q0.max_cells * (uint64_t) (g.n_rot / 2) * 4 * 2) / 1048576.0);
+            if (!strata::kernels::qsa_slot_topk_runtime().env_error.empty()) {
+                std::fprintf(stderr, "strata generate: STRATA_QSA_SLOT_TOPK ignored (%s)\n",
+                             strata::kernels::qsa_slot_topk_runtime().env_error.c_str());
+            } else if (strata::kernels::qsa_slot_topk_configured()) {
+                std::fprintf(stderr, "strata generate: STRATA_QSA_SLOT_TOPK active: max_top_k=%lld (default=%lld, dynamic=%d, at=%lld)\n",
+                             (long long) strata::kernels::qsa_max_slot_top_k(g.idx_top_k), (long long) g.idx_top_k,
+                             strata::kernels::qsa_slot_topk_dynamic() ? 1 : 0, (long long) strata::kernels::qsa_slot_topk_at());
+            }
         }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
@@ -14340,7 +14348,7 @@ int main(int argc, char** argv) {
         uint64_t loop_key_cached = strata::kernels::loop_cache_key(
             strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
             strata::kernels::loop_adapter().cd_thinking,
-            strata::kernels::loop_adapter().think_only);   // the loop mode the live session and the checkpoints were read with
+            strata::kernels::loop_adapter().think_only) ^ strata::kernels::qsa_slot_topk_cache_hash(g.idx_top_k);   // the loop/slot-topk mode the live session and checkpoints were read with
 #endif
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
@@ -19589,6 +19597,8 @@ int main(int argc, char** argv) {
             float req_ko_delta = o.ko_filter_delta, req_ko_para = o.ko_filter_para_delta;
             int req_ko_kor = -1, req_ko_foreign = -1;
             std::string req_ko_bad;   // the first ko_* key that did not parse
+            bool req_qsa_topk_set = false;
+            std::string req_qsa_topk_spec;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
                 for (;;) {
@@ -19654,6 +19664,7 @@ int main(int argc, char** argv) {
                     else if (key == "ko_para_delta") { if (!parse_ko_shift(tok.c_str() + eq + 1, false, req_ko_para) && req_ko_bad.empty()) req_ko_bad = tok; }
                     else if (key == "ko_kor_prompt") req_ko_kor = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "ko_foreign_start") req_ko_foreign = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
+                    else if (key == "qsa_slot_topk") { req_qsa_topk_spec = tok.substr(eq + 1); req_qsa_topk_set = true; }
                     else if (key == "img_keys") {
                         req_img_keys.clear();
                         const char* q = tok.c_str() + eq + 1;
@@ -19703,6 +19714,18 @@ int main(int argc, char** argv) {
             if (req_ko_mode != strata::core::KoFilterMode::off && !ko_table.loaded()) {
                 std::printf("ERR ko_filter: this engine was started without --ko-filter-table\n");
                 continue;
+            }
+            struct QsaSlotTopkScopeGuard {
+                bool armed = false;
+                ~QsaSlotTopkScopeGuard() { if (armed) strata::kernels::qsa_slot_topk_clear_override(); }
+            } qsa_topk_guard;
+            if (req_qsa_topk_set) {
+                std::string qerr;
+                if (!strata::kernels::qsa_slot_topk_set_override(req_qsa_topk_spec, g.idx_top_k, qerr)) {
+                    std::printf("ERR %s\n", qerr.c_str());
+                    continue;
+                }
+                qsa_topk_guard.armed = true;
             }
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
             std::vector<float> req_bias;
@@ -19918,7 +19941,7 @@ int main(int argc, char** argv) {
             };
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
 #ifdef STRATA_WITH_LOOP
-            const uint64_t want_loop_key = req_loop.cache_key();   // states read in another loop mode are never resumed
+            const uint64_t want_loop_key = req_loop.cache_key() ^ strata::kernels::qsa_slot_topk_cache_hash(g.idx_top_k);   // states read in another loop or slot-topk mode are never resumed
 #endif
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
