@@ -163,6 +163,16 @@ class Resolve(unittest.TestCase):
         r = {}
         self.assertEqual(ko_filter.resolve(r, Engine(TABLE_CONTEXT), KOREAN, {"type": "text"})["mode"], "context")
 
+    def test_batch_slots_refuse_active_filter(self):
+        batch_off = Engine({**TABLE_OFF, "batch": 4})
+        batch_on = Engine({**TABLE_CONTEXT, "batch": 4})
+        self.assertIsNone(ko_filter.resolve({}, batch_off, KOREAN))
+        self.assertEqual(ko_filter.resolve({"ko_filter": "off"}, batch_on, KOREAN), {"mode": "off"})
+        for eng, req in ((batch_off, {"ko_filter": "context"}), (batch_off, {"hanja_filter": True}), (batch_on, {})):
+            with self.assertRaises(ValueError) as ctx:
+                ko_filter.resolve(dict(req), eng, KOREAN)
+            self.assertIn("parallel", str(ctx.exception))
+
 
 class GenKeys(unittest.TestCase):
     def test_serialization(self):
@@ -353,8 +363,10 @@ class Builder(unittest.TestCase):
                 b.main()
             data = out.read_bytes()
             meta = json.loads(out.with_suffix(".bin.json").read_text(encoding="utf-8"))
-        magic, version, n, flags, uncond, kor, glue, eng = struct.unpack("<4sIIIIIII", data[:32])
-        self.assertEqual((magic, version, n, flags), (b"KOFT", 1, 16, 0))
+        magic, version, n, fp32, uncond, kor, glue, eng = struct.unpack("<4sIIIIIII", data[:32])
+        self.assertEqual((magic, version, n), (b"KOFT", 1, 16))
+        self.assertNotEqual(fp32, 0)
+        self.assertEqual(meta["vocab_fp32"], f"0x{fp32:08x}")
         self.assertEqual(len(data), 32 + 2 * 16)
         lists, classes = data[32:48], data[48:64]
         self.assertEqual(list(lists[:11]), [8, 4, 1, 0, 2, 2, 0, 0, 0, 0, 0])

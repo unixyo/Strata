@@ -1212,7 +1212,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const strata::kernels::QsaShapes s = shapes_of(g);
     const strata::kernels::QsaShapes s_max = strata::kernels::qsa_shapes_max_slot(s);
     cap_ = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s_max);
-    max_blocks_ = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    const auto& qsa0 = ss.qsa_states[ss.qsa_primary()];
+    if (qsa0.kv_mode == 1 && qsa0.n_slots > 0 && strata::kernels::qsa_slot_topk_configured()) {
+        const int64_t need_pages = strata::kernels::qsa_slot_topk_max_pages(s_max.idx_top_k, s.page_size, s.idx_block);
+        if (need_pages > qsa0.n_slots) {
+            err = "verify: STRATA_QSA_SLOT_TOPK requires " + std::to_string((long long) need_pages) +
+                  " KV resident pages per row, exceeding --kv-resident capacity (" +
+                  std::to_string((long long) qsa0.n_slots) + " pages)";
+            return false;
+        }
+    }
+    max_blocks_ = qsa0.max_cells / s.idx_block + 2;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s_max);
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
@@ -1231,7 +1241,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
 
-    step_slots_ = std::max<int>(1, (int) nQ);
+    step_slots_ = strata::kernels::qsa_slot_topk_configured() ? std::max<int>(1, (int) nQ) : 1;
     const uint64_t step_words = (uint64_t) step_slots_ * T * strata::kernels::kStepCount;
 
     // ---- mapped staging
@@ -2582,10 +2592,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 const int32_t* step_qi = step_ + (size_t) (qi < step_slots_ ? qi : 0) * MT * kStepCount;
-                const strata::kernels::QsaShapes s_qi = strata::kernels::qsa_shapes_for_slot(s, qi);
-                const int64_t cap_qi = strata::kernels::qsa_slot_topk_dynamic()
-                                           ? cap_
-                                           : strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s_qi);
+                // Graph stride / cap must come strictly from startup reservation (env_cfg), never a transient request override.
+                const strata::kernels::QsaShapes s_qi = strata::kernels::qsa_slot_topk_dynamic()
+                                                            ? strata::kernels::qsa_shapes_max_slot(s)
+                                                            : strata::kernels::qsa_shapes_startup_slot(s, qi);
+                const int64_t cap_qi = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s_qi);
                 const int64_t attn_scratch_qi = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_qi, s_qi);
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
                 // window's rows each - row-wise identical arithmetic (STRATA_DEC_BATCH=0: token by token)
@@ -3138,22 +3149,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 11, grp);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph); an identity-resident
                 // window (STRATA_KV_SHORT_FAST, set_variant) has every block it can name in its slot already.
-                // When expanded per-slot top_k makes n * max_pages_per_q exceed st.n_slots (e.g. T=16, top_k=4096,
-                // --kv-resident 40960 -> n_slots=10240), split resolve+attend into sub-batches of sub_max rows so
-                // kv_stream_resolve never drops pages (silent drop = 0; for T <= 8 this runs 1 iteration, identical graph).
-                if (qbr) join(0);   // the query, for attention
+                // Only when per-slot top_k is configured AND n * max_pages_qi exceeds st.n_slots, split resolve+attend
+                // into sub-batches of sub_max rows so kv_stream_resolve never drops pages; otherwise keep the exact stock
+                // sequence (resolve before join(0), then attention) so default graphs stay bit-identical.
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                const int64_t max_pages_qi = (cap_qi + s_qi.page_size - 1) / s_qi.page_size + 1;
-                const int sub_max = (st.kv_mode == 1 && !(gvar_ & kVarShortKv) && st.n_slots > 0 && max_pages_qi > 0)
-                                        ? std::max<int>(1, (int) (st.n_slots / max_pages_qi))
-                                        : n;
+                const int64_t max_pages_qi = strata::kernels::qsa_slot_topk_max_pages(s_qi.idx_top_k, s_qi.page_size, s_qi.idx_block);
+                const bool need_sub_split = strata::kernels::qsa_slot_topk_configured() && st.kv_mode == 1 &&
+                                            !(gvar_ & kVarShortKv) && st.n_slots > 0 && max_pages_qi > 0 &&
+                                            (int64_t) n * max_pages_qi > st.n_slots;
+                const int sub_max = need_sub_split ? std::max<int>(1, (int) (st.n_slots / max_pages_qi)) : n;
                 for (int off = 0; off < n; off += sub_max) {
                     const int m = std::min(sub_max, n - off);
                     const int t0 = tb + off;
                     if (!(gvar_ & kVarShortKv))
                         qsa_kv_resolve(st, *g_, sel_ + (size_t) t0 * cap_qi, step_qi + t0 * kStepCount, m, cap_qi, cs);
-                    if (off == 0) stamp(l, 12, grp);
+                    if (off == 0) {
+                        stamp(l, 12, grp);
+                        if (qbr) join(0);   // the query, for attention (never stalls the first resolve)
+                    }
                     if (!(split_attn && qsa_decode_attn_split(qcur_ + t0 * NH * HD, pools, sel_ + (size_t) t0 * cap_qi,
                                                               step_qi + t0 * kStepCount, cap_qi, s_qi,
                                                               attn_scratch_ + (size_t) t0 * attn_scratch_qi,

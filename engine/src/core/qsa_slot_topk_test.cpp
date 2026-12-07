@@ -91,7 +91,8 @@ int main() {
         CHECK(qsa_slot_topk_cache_hash(2048) == 0ull);
     }
 
-    // 4. Static startup slot cap (no cap:K): widening an unreserved slot at request time must be refused
+    // 4. Static startup slot cap (no cap:K): widening an unreserved slot at request time must be refused,
+    //    and narrowing a slot at request time must NEVER shrink qsa_slot_top_k_startup() (graph stride safety).
     {
         auto& rt = qsa_slot_topk_runtime();
         rt = QsaSlotTopkRuntime{};
@@ -101,7 +102,28 @@ int main() {
         CHECK(qsa_max_slot_top_k(2048) == 4096);
         CHECK(qsa_slot_topk_set_override("10:4096", 2048, err));
         CHECK(qsa_slot_topk_set_override("off", 2048, err));
+        CHECK(qsa_slot_topk_set_override("all:1024", 2048, err));
+        CHECK(qsa_slot_top_k(10, 2048) == 1024);
+        CHECK(qsa_slot_top_k_startup(10, 2048) == 4096);   // startup cap untouched!
+        CHECK(qsa_slot_top_k_startup(0, 2048) == 2048);    // default slot startup cap untouched!
         CHECK(!qsa_slot_topk_set_override("12:4096", 2048, err));
+        qsa_slot_topk_clear_override();
+    }
+
+    // 5. Unconfigured stock engine: non-default per-request override must be refused; resident-slots floor enforced
+    {
+        auto& rt = qsa_slot_topk_runtime();
+        rt = QsaSlotTopkRuntime{};
+        std::string err;
+        CHECK(!qsa_slot_topk_configured());
+        CHECK(!qsa_slot_topk_set_override("all:1024", 2048, err));   // stock engine has step_slots_==1
+        CHECK(qsa_slot_topk_set_override("off", 2048, err));         // explicit "off" stays allowed
+        qsa_slot_topk_clear_override();
+
+        // Single-row resident pool overflow guard (e.g. K=16384 needs 4098 pages > 1024 slots from --kv-resident 4096)
+        CHECK(qsa_slot_topk_parse("cap:16384", rt.env_cfg, err, true));
+        CHECK(!qsa_slot_topk_set_override("10:16384", 2048, err, /*resident_slots=*/1024, /*page_size=*/4, /*idx_block=*/4));
+        CHECK(qsa_slot_topk_set_override("10:4096", 2048, err, /*resident_slots=*/2048, /*page_size=*/4, /*idx_block=*/4));
         qsa_slot_topk_clear_override();
     }
 

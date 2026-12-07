@@ -296,6 +296,12 @@ void test_state(const KoFilterTable& tab) {
         KoFilterState t = fresh(tab, KoFilterMode::context, kKoDefaultDelta, true, false, true);   // inside <think>: no guard
         t.feed(T_TOOL);
         CHECK(!t.in_tool_call);
+        // unknown </tool_call> (-1): must NOT enter in_tool_call (otherwise the filter stays permanently muted)
+        KoFilterState u;
+        u.reset_for_request(KoFilterMode::context, &tab, kKoDefaultDelta, kKoDefaultParaDelta, true, false, false,
+                            T_THINK, T_THINK_END, T_TOOL, -1);
+        u.feed(T_TOOL);
+        CHECK(!u.in_tool_call && u.active());
     }
 }
 
@@ -358,7 +364,16 @@ void test_prompt_flags(const KoFilterTable& tab) {
 
 void test_real_table() {
     const char* p_env = std::getenv("STRATA_TEST_KO_FILTER_PATH");
-    if (p_env == nullptr || p_env[0] == '\0') {
+    const char* gguf_env = std::getenv("STRATA_TEST_GGUF_PATH");
+    const bool has_p = p_env != nullptr && p_env[0] != '\0';
+    const bool has_gguf = gguf_env != nullptr && gguf_env[0] != '\0';
+    if (!has_p) {
+        if (has_gguf) {
+            CHECK(std::filesystem::exists(gguf_env));
+            CHECK(false);
+            std::fprintf(stderr, "ko_filter_test: STRATA_TEST_GGUF_PATH is set (%s) without STRATA_TEST_KO_FILTER_PATH\n", gguf_env);
+            return;
+        }
         std::puts("ko_filter_test: STRATA_TEST_KO_FILTER_PATH not set: the real table is not checked");
         return;
     }
@@ -384,10 +399,25 @@ void test_real_table() {
     CHECK(other == 0);
     CHECK(by_bit[0] == tab.uncond_count && by_bit[1] == tab.kor_count && by_bit[2] == tab.glue_count && by_bit[3] == tab.eng_count);
     for (int32_t id : {248068, 248069, 248058, 248059}) CHECK(tab.list_mask[(size_t) id] == 0 && tab.ctx_class[(size_t) id] == 0);
+    // verify ID-order tokenizer fingerprint matches the real Qwen4 GGUF when requested
+    if (has_gguf) {
+        const std::string gguf = gguf_env;
+        CHECK(std::filesystem::exists(gguf));
+        CHECK(tab.vocab_fp32 != 0);
+        if (std::filesystem::exists(gguf) && tab.vocab_fp32 != 0) {
+            std::vector<int32_t> found;
+            int64_t nv = 0;
+            uint32_t fp = 0;
+            CHECK(ko_gguf_inspect_vocab(gguf, {"<think>", "</think>", "<tool_call>", "</tool_call>"}, found, nv, fp, err));
+            CHECK(nv == 248320);
+            CHECK(fp == tab.vocab_fp32);
+            CHECK(found.size() == 4 && found[0] == 248068 && found[1] == 248069 && found[2] == 248058 && found[3] == 248059);
+        }
+    }
     KoFilterTable wrong;
     CHECK(!wrong.load_file(p, 151936, err));
-    std::printf("ko_filter_test: real table %s: uncond %u, kor %u, glue %u, eng %u\n", p.c_str(), tab.uncond_count, tab.kor_count,
-                tab.glue_count, tab.eng_count);
+    std::printf("ko_filter_test: real table %s: uncond %u, kor %u, glue %u, eng %u, fp 0x%08x\n", p.c_str(), tab.uncond_count, tab.kor_count,
+                tab.glue_count, tab.eng_count, tab.vocab_fp32);
 }
 
 }  // namespace

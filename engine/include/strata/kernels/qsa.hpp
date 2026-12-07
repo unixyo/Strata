@@ -539,6 +539,14 @@ inline int64_t qsa_max_slot_top_k(int64_t default_top_k) {
     return mx;
 }
 
+// Startup per-slot top-k capacity (env_cfg only; never affected by transient per-request overrides).
+inline int64_t qsa_slot_top_k_startup(int64_t qi, int64_t default_top_k) {
+    const auto& cfg = qsa_slot_topk_runtime().env_cfg;
+    if (qi < 0 || qi >= kQsaMaxSlots) return default_top_k;
+    const int32_t v = cfg.slot[(size_t) qi];
+    return v > 0 ? (int64_t) v : default_top_k;
+}
+
 inline int64_t qsa_slot_top_k(int64_t qi, int64_t default_top_k, int64_t n_kv = -1) {
     const auto& rt = qsa_slot_topk_runtime();
     if (n_kv >= 0 && rt.topk_at > 0 && n_kv < rt.topk_at) return default_top_k;
@@ -548,9 +556,20 @@ inline int64_t qsa_slot_top_k(int64_t qi, int64_t default_top_k, int64_t n_kv = 
     return v > 0 ? (int64_t) v : default_top_k;
 }
 
+inline int64_t qsa_slot_topk_max_pages(int64_t top_k, int64_t page_size, int64_t idx_block = 4) {
+    const int64_t cap = top_k + std::max<int64_t>(idx_block - 1, 0);
+    return (cap + page_size - 1) / page_size + 1;
+}
+
 inline QsaShapes qsa_shapes_max_slot(const QsaShapes& base) {
     QsaShapes s = base;
     s.idx_top_k = qsa_max_slot_top_k(base.idx_top_k);
+    return s;
+}
+
+inline QsaShapes qsa_shapes_startup_slot(const QsaShapes& base, int64_t qi) {
+    QsaShapes s = base;
+    s.idx_top_k = qsa_slot_top_k_startup(qi, base.idx_top_k);
     return s;
 }
 
@@ -560,21 +579,42 @@ inline QsaShapes qsa_shapes_for_slot(const QsaShapes& base, int64_t qi, int64_t 
     return s;
 }
 
-inline bool qsa_slot_topk_set_override(const std::string& spec, int64_t default_top_k, std::string& err) {
+inline bool qsa_slot_topk_set_override(const std::string& spec, int64_t default_top_k, std::string& err,
+                                       int64_t resident_slots = 0, int64_t page_size = 4, int64_t idx_block = 4) {
     auto& rt = qsa_slot_topk_runtime();
     QsaSlotTopkConfig parsed;
     if (!qsa_slot_topk_parse(spec, parsed, err, /*allow_cap=*/false)) return false;
+    // Per-request overrides require startup slot-step allocation (STRATA_QSA_SLOT_TOPK=cap:K or explicit slots).
+    // On an unconfigured stock engine (step_slots_==1), only "off" / all-default is a no-op.
+    bool any_non_default = false;
+    for (int qi = 0; qi < kQsaMaxSlots; ++qi) {
+        const int64_t req_k = parsed.slot[(size_t) qi] > 0 ? parsed.slot[(size_t) qi] : default_top_k;
+        if (req_k != default_top_k) { any_non_default = true; break; }
+    }
+    if (!rt.env_cfg.any && any_non_default) {
+        err = "qsa_slot_topk: per-request overrides require starting with STRATA_QSA_SLOT_TOPK=cap:K (e.g. cap:4096)";
+        return false;
+    }
     const int64_t cap_limit = qsa_max_slot_top_k(default_top_k);
     for (int qi = 0; qi < kQsaMaxSlots; ++qi) {
+        const int64_t req_k = parsed.slot[(size_t) qi] > 0 ? parsed.slot[(size_t) qi] : default_top_k;
         if (parsed.slot[(size_t) qi] > cap_limit) {
             err = "qsa_slot_topk: slot " + std::to_string(qi) + " top_k=" + std::to_string(parsed.slot[(size_t) qi]) +
                   " exceeds reserved cap " + std::to_string((long long) cap_limit) +
                   " (start with STRATA_QSA_SLOT_TOPK=cap:" + std::to_string(parsed.slot[(size_t) qi]) + ")";
             return false;
         }
+        if (resident_slots > 0 && page_size > 0 &&
+            qsa_slot_topk_max_pages(req_k, page_size, idx_block) > resident_slots) {
+            err = "qsa_slot_topk: slot " + std::to_string(qi) + " top_k=" + std::to_string((long long) req_k) +
+                  " requires " + std::to_string((long long) qsa_slot_topk_max_pages(req_k, page_size, idx_block)) +
+                  " KV resident pages per row, exceeding --kv-resident capacity (" +
+                  std::to_string((long long) resident_slots) + " pages)";
+            return false;
+        }
     }
     if (!rt.env_cfg.dynamic) {
-        // Without cap:K, graphs captured fixed per-slot cap_qi; reject overrides that widen a slot beyond its startup cap.
+        // Without cap:K, graphs captured fixed per-slot cap_qi from startup env_cfg; reject overrides that widen a slot.
         for (int qi = 0; qi < kQsaMaxSlots; ++qi) {
             const int64_t start_k = rt.env_cfg.slot[(size_t) qi] > 0 ? rt.env_cfg.slot[(size_t) qi] : default_top_k;
             const int64_t req_k = parsed.slot[(size_t) qi] > 0 ? parsed.slot[(size_t) qi] : default_top_k;

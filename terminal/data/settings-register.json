@@ -58733,7 +58733,7 @@
    "reads": [
     {
      "file": "engine/include/strata/kernels/qsa.hpp",
-     "line": 484,
+     "line": 506,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -58849,7 +58849,7 @@
    "reads": [
     {
      "file": "engine/include/strata/kernels/qsa.hpp",
-     "line": 491,
+     "line": 513,
      "backend": "cuda",
      "fn": "getenv"
     }

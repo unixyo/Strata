@@ -1650,6 +1650,15 @@ bool parse_ko_shift(const char* s, bool allow_inf, float& out) {
     return true;
 }
 
+// --draft-conf / --draft-conf-think / GEN draft_conf*: strict finite number (rejects garbage strings like "abc" or "nan").
+bool parse_draft_conf(const char* s, bool allow_neg, double& out) {
+    char* e = nullptr;
+    const double v = std::strtod(s, &e);
+    if (e == s || *e != '\0' || !std::isfinite(v)) return false;
+    out = (allow_neg && v < 0.0) ? -1.0 : std::clamp(v, 0.0, 1.0);
+    return true;
+}
+
 // A prompt ends inside a <think> span when its last <think> has no </think> after it (a template that closes the
 // span for enable_thinking=false, or no <think> at all: outside).
 template <typename Id>
@@ -4453,10 +4462,19 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
         }
-        else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
+        else if (a == "--draft-conf") {
+            const char* v = next("--draft-conf");
+            if (!parse_draft_conf(v, false, o.draft_conf)) {
+                std::fprintf(stderr, "--draft-conf: expected a finite number in [0, 1], got '%s'\n", v);
+                return 2;
+            }
+        }
         else if (a == "--draft-conf-think") {
-            const double v = std::atof(next("--draft-conf-think"));
-            o.draft_conf_think = v < 0.0 ? -1.0 : std::min(v, 1.0);
+            const char* v = next("--draft-conf-think");
+            if (!parse_draft_conf(v, true, o.draft_conf_think)) {
+                std::fprintf(stderr, "--draft-conf-think: expected a finite number (< 0 to inherit --draft-conf), got '%s'\n", v);
+                return 2;
+            }
         }
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
@@ -8161,9 +8179,14 @@ int main(int argc, char** argv) {
                                      "(%.1f MiB saved): the native rope and QSA indexer kernels compute their angles\n",
                              (double) ((uint64_t) q0.max_cells * (uint64_t) (g.n_rot / 2) * 4 * 2) / 1048576.0);
             if (!strata::kernels::qsa_slot_topk_runtime().env_error.empty()) {
-                std::fprintf(stderr, "strata generate: STRATA_QSA_SLOT_TOPK ignored (%s)\n",
+                std::fprintf(stderr, "strata generate: invalid STRATA_QSA_SLOT_TOPK (%s)\n",
                              strata::kernels::qsa_slot_topk_runtime().env_error.c_str());
+                return 2;
             } else if (strata::kernels::qsa_slot_topk_configured()) {
+                if (o.batch > 0) {
+                    std::fprintf(stderr, "strata generate: STRATA_QSA_SLOT_TOPK is not supported with --batch (run without --parallel)\n");
+                    return 2;
+                }
                 std::fprintf(stderr, "strata generate: STRATA_QSA_SLOT_TOPK active: max_top_k=%lld (default=%lld, dynamic=%d, at=%lld)\n",
                              (long long) strata::kernels::qsa_max_slot_top_k(g.idx_top_k), (long long) g.idx_top_k,
                              strata::kernels::qsa_slot_topk_dynamic() ? 1 : 0, (long long) strata::kernels::qsa_slot_topk_at());
@@ -8842,6 +8865,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --ko-filter %s needs --ko-filter-table\n", strata::core::ko_filter_mode_name(o.ko_filter));
         return 2;
     }
+    if (o.batch > 0 && o.ko_filter != strata::core::KoFilterMode::off) {
+        std::fprintf(stderr, "strata generate: --ko-filter %s is not supported with --batch (run without --parallel or set --ko-filter off)\n",
+                     strata::core::ko_filter_mode_name(o.ko_filter));
+        return 2;
+    }
     if (!o.ko_filter_table.empty()) {
         if (!ko_table.load_file(o.ko_filter_table, (int32_t) n_vocab, err)) {
             std::fprintf(stderr, "strata generate: --ko-filter-table: %s\n", err.c_str());
@@ -8849,31 +8877,38 @@ int main(int argc, char** argv) {
         }
         std::vector<int32_t> found(4, -1);
         const char* ids_from = "the Qwen4 IDs";
-#ifdef STRATA_WITH_LOOP
-        if (!o.native_shards.empty()) {
+        uint32_t gguf_fp = 0;
+        const std::string vocab_gguf = !o.native_shards.empty() ? o.native_shards.front() : o.ple_gguf;
+        if (!vocab_gguf.empty()) {
             int64_t n_seen = 0;
             std::string verr;
-            if (strata::kernels::loop_gguf_token_ids(o.native_shards.front(), {"<think>", "</think>", "<tool_call>", "</tool_call>"},
-                                                     found, n_seen, verr))
+            if (strata::core::ko_gguf_inspect_vocab(vocab_gguf, {"<think>", "</think>", "<tool_call>", "</tool_call>"},
+                                                    found, n_seen, gguf_fp, verr)) {
                 ids_from = "the model's vocabulary";
-            else
+                if (ko_table.vocab_fp32 != 0 && gguf_fp != 0 && ko_table.vocab_fp32 != gguf_fp) {
+                    std::fprintf(stderr, "strata generate: --ko-filter-table %s: tokenizer fingerprint mismatch "
+                                         "(table=0x%08x, model=0x%08x); rebuild the table for this model's tokenizer\n",
+                                 o.ko_filter_table.c_str(), ko_table.vocab_fp32, gguf_fp);
+                    return 2;
+                }
+            } else {
                 found.assign(4, -1);
+            }
         }
-#endif
         const bool qwen4_vocab = n_vocab == 248320;   // a vocabulary that does not name them: the Qwen4 IDs
         auto pick = [&](int k, int32_t qwen4_id) { return found[(size_t) k] >= 0 ? found[(size_t) k] : qwen4_vocab ? qwen4_id : -1; };
         ko_think_start = pick(0, 248068);
         ko_think_end = pick(1, 248069);
         ko_tool_start = pick(2, 248058);
         ko_tool_end = pick(3, 248059);
-        std::fprintf(stderr, "strata generate: --ko-filter-table %s: %d tokens (uncond %u, kor %u, glue %u, eng %u); <think> %d, </think> %d, "
+        std::fprintf(stderr, "strata generate: --ko-filter-table %s: %d tokens (uncond %u, kor %u, glue %u, eng %u, fp 0x%08x); <think> %d, </think> %d, "
                              "<tool_call> %d, </tool_call> %d (%s); requests default to %s, delta %g, paragraph %g\n",
                      o.ko_filter_table.c_str(), (int) ko_table.vocab_size, ko_table.uncond_count, ko_table.kor_count, ko_table.glue_count,
-                     ko_table.eng_count, (int) ko_think_start, (int) ko_think_end, (int) ko_tool_start, (int) ko_tool_end,
+                     ko_table.eng_count, ko_table.vocab_fp32, (int) ko_think_start, (int) ko_think_end, (int) ko_tool_start, (int) ko_tool_end,
                      std::find(found.begin(), found.end(), -1) == found.end() ? ids_from : qwen4_vocab ? "the Qwen4 IDs" : "partly unknown",
                      strata::core::ko_filter_mode_name(o.ko_filter), (double) o.ko_filter_delta, (double) o.ko_filter_para_delta);
         if (o.batch > 0)
-            std::fprintf(stderr, "strata generate: --ko-filter-table: --batch slot rows decode without the filter (it applies to the solo decode windows)\n");
+            std::fprintf(stderr, "strata generate: --ko-filter-table: --batch requests with ko_filter != off will be refused\n");
     }
     // the <think> / </think> of --draft-conf-think: the loaded loop adapter's, else the Korean filter's, else the Qwen4 IDs
     int32_t draft_th_start = ko_think_start >= 0 ? ko_think_start : n_vocab == 248320 ? 248068 : -1;
@@ -8885,6 +8920,15 @@ int main(int argc, char** argv) {
         if (la.think_end_id >= 0) draft_th_end = la.think_end_id;
     }
 #endif
+    if (o.draft_conf_think >= 0.0) {
+        if (draft_th_start < 0 || draft_th_end < 0)
+            std::fprintf(stderr, "strata generate: warning: --draft-conf-think %.2f has no known <think>/</think> IDs for n_vocab=%lld; "
+                                 "falling back to --draft-conf %.2f\n",
+                         o.draft_conf_think, (long long) n_vocab, o.draft_conf);
+        else
+            std::fprintf(stderr, "strata generate: --draft-conf-think %.2f (answer %.2f; <think> %d, </think> %d)\n",
+                         o.draft_conf_think, o.draft_conf, (int) draft_th_start, (int) draft_th_end);
+    }
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -14372,6 +14416,8 @@ int main(int argc, char** argv) {
             strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
             strata::kernels::loop_adapter().cd_thinking,
             strata::kernels::loop_adapter().think_only) ^ strata::kernels::qsa_slot_topk_cache_hash(g.idx_top_k);   // the loop/slot-topk mode the live session and checkpoints were read with
+#else
+        uint64_t qsa_topk_key_cached = strata::kernels::qsa_slot_topk_cache_hash(g.idx_top_k);   // non-loop builds: isolate caches when per-request slot-topk changes
 #endif
         // without --mtp the conversation cache stays on: a parked image carries the draft layer's K/V only when there is one
         // (the snapshots accept a null draft)
@@ -14733,7 +14779,7 @@ int main(int argc, char** argv) {
             std::vector<ConvCheckpoint>& checks;          ///< moved apart into stage parts for the capture, put back after
             bool cvec;
 #ifdef STRATA_WITH_LOOP
-            uint64_t loop_key;                            ///< the loop mode the source was read with (loop_cache_key)
+            uint64_t loop_key;                            ///< the loop / slot-topk mode the source was read with
 #endif
             strata::core::SessionState& session;          ///< stage 0's
             std::vector<strata::core::SessionState*> stage_sessions;   ///< the later stages', in stage order (stages[k]->dev)
@@ -17812,7 +17858,7 @@ int main(int argc, char** argv) {
             const size_t n_st = stages.size();
             static const std::vector<ImgKey> no_imgs;
 #ifdef STRATA_WITH_LOOP
-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, 0, *bslot_ss[0][(size_t) b], {},   // (--batch has no loop)
+            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, 0, *bslot_ss[0][(size_t) b], {},   // (--batch has no loop / slot-topk)
 #else
             ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
 #endif
@@ -19621,6 +19667,7 @@ int main(int argc, char** argv) {
             float req_ko_delta = o.ko_filter_delta, req_ko_para = o.ko_filter_para_delta;
             int req_ko_kor = -1, req_ko_foreign = -1;
             std::string req_ko_bad;   // the first ko_* key that did not parse
+            std::string req_dc_bad;   // the first draft_conf* key that did not parse
             bool req_qsa_topk_set = false;
             std::string req_qsa_topk_spec;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
@@ -19680,8 +19727,8 @@ int main(int argc, char** argv) {
                     else if (key == "pcie_frac") { req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); req_pcie_set = true; }
                     else if (key == "spec_min_p") { req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); req_min_p_set = true; }
                     else if (key == "draft") req_draft = tok.substr(eq + 1);
-                    else if (key == "draft_conf") req_draft_conf = std::clamp((double) fv, 0.0, 1.0);
-                    else if (key == "draft_conf_think") req_draft_conf_think = fv < 0.0f ? -1.0 : std::clamp((double) fv, 0.0, 1.0);
+                    else if (key == "draft_conf") { if (!parse_draft_conf(tok.c_str() + eq + 1, false, req_draft_conf) && req_dc_bad.empty()) req_dc_bad = tok; }
+                    else if (key == "draft_conf_think") { if (!parse_draft_conf(tok.c_str() + eq + 1, true, req_draft_conf_think) && req_dc_bad.empty()) req_dc_bad = tok; }
                     else if (key == "pipe") req_pipe = std::max(0.0, (double) fv);
                     else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0 ? 1 : 0;
                     else if (key == "slot_read") req_slot_read = std::atoi(tok.c_str() + eq + 1) != 0;
@@ -19733,6 +19780,10 @@ int main(int argc, char** argv) {
                 continue;
             }
 #endif
+            if (!req_dc_bad.empty()) {
+                std::printf("ERR %s: expected a finite number (0..1; < 0 inherits draft_conf for draft_conf_think)\n", req_dc_bad.c_str());
+                continue;
+            }
             if (!req_ko_bad.empty()) {
                 std::printf("ERR %s: expected ko_filter=off|static|context, ko_delta=F|inf, ko_para_delta=F (F >= 0)\n", req_ko_bad.c_str());
                 continue;
@@ -19741,13 +19792,24 @@ int main(int argc, char** argv) {
                 std::printf("ERR ko_filter: this engine was started without --ko-filter-table\n");
                 continue;
             }
+            if (admit_slot >= 0 && req_ko_mode != strata::core::KoFilterMode::off) {
+                std::printf("ERR ko_filter: not supported with --batch (run without --parallel or set ko_filter=off)\n");
+                continue;
+            }
             struct QsaSlotTopkScopeGuard {
                 bool armed = false;
                 ~QsaSlotTopkScopeGuard() { if (armed) strata::kernels::qsa_slot_topk_clear_override(); }
             } qsa_topk_guard;
             if (req_qsa_topk_set) {
+                if (admit_slot >= 0) {
+                    std::printf("ERR qsa_slot_topk: not supported with --batch (run without --parallel)\n");
+                    continue;
+                }
+                const auto& qsa0 = ss.qsa_states[ss.qsa_primary()];
+                const auto qs = strata::core::qsa_shapes(g);
+                const int64_t res_slots = (qsa0.kv_mode == 1 && qsa0.n_slots > 0) ? qsa0.n_slots : 0;
                 std::string qerr;
-                if (!strata::kernels::qsa_slot_topk_set_override(req_qsa_topk_spec, g.idx_top_k, qerr)) {
+                if (!strata::kernels::qsa_slot_topk_set_override(req_qsa_topk_spec, g.idx_top_k, qerr, res_slots, qs.page_size, qs.idx_block)) {
                     std::printf("ERR %s\n", qerr.c_str());
                     continue;
                 }
@@ -19968,6 +20030,17 @@ int main(int argc, char** argv) {
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
 #ifdef STRATA_WITH_LOOP
             const uint64_t want_loop_key = req_loop.cache_key() ^ strata::kernels::qsa_slot_topk_cache_hash(g.idx_top_k);   // states read in another loop or slot-topk mode are never resumed
+#else
+            const uint64_t want_qsa_topk_key = strata::kernels::qsa_slot_topk_cache_hash(g.idx_top_k);
+            if (want_qsa_topk_key != qsa_topk_key_cached) {
+                // Non-loop builds do not tag parked/spilled images with loop_key: flush all cached states when slot-topk changes.
+                live_ok = false;
+                checks.clear();
+                tail_ckpt_len = -1;
+                (void) conversations.clear();
+                (void) spill_clear();
+                qsa_topk_key_cached = want_qsa_topk_key;
+            }
 #endif
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
@@ -23601,13 +23674,7 @@ int main(int argc, char** argv) {
                 if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    const double dc = active_draft_conf();
-                    double chain = 1.0;
-                    for (int t = 1; t < cap; ++t) {
-                        if (dc > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < dc) break; }
-                        else if (req_spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) req_spec_min_p) break;
-                        ++n_pf;
-                    }
+                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
                     auto pf = [&](int32_t tok) {
                         uint32_t rows16[strata::kernels::PLE_N_HEADS];

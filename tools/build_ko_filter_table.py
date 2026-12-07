@@ -256,6 +256,15 @@ def build_from_tokenizer_json(tok_dir: Path, vocab_size: int | None = None):
     counts = {"uncond": 0, "kor": 0, "kor_lead": 0, "glue": 0, "eng": 0}
     special_ids = {}
 
+    # ID-order FNV-1a 32-bit tokenizer fingerprint (matches strata::core::ko_gguf_inspect_vocab)
+    h = 2166136261
+    for i in range(n_tok):
+        s_tok = added.get(i) if i in added else inv.get(i, "")
+        for b in s_tok.encode("utf-8"):
+            h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+        h = ((h ^ 0) * 16777619) & 0xFFFFFFFF
+    vocab_fp32 = h if h != 0 else 1
+
     for i in range(n_tok):
         if i in added:
             s = added[i]
@@ -299,7 +308,7 @@ def build_from_tokenizer_json(tok_dir: Path, vocab_size: int | None = None):
                 list_mask[i] = BIT_GLUE
                 counts["glue"] += 1
 
-    return V, bytes(list_mask), bytes(ctx_class), counts, special_ids, hashlib.sha256(hash_path.read_bytes()).hexdigest()
+    return V, bytes(list_mask), bytes(ctx_class), counts, special_ids, hashlib.sha256(hash_path.read_bytes()).hexdigest(), vocab_fp32
 
 
 def main():
@@ -309,10 +318,10 @@ def main():
     ap.add_argument("--vocab-size", type=int, default=248320, help="Pad table to engine n_vocab (default 248320)")
     args = ap.parse_args()
 
-    V, list_mask, ctx_class, counts, special_ids, tok_sha = build_from_tokenizer_json(args.tokenizer_dir, args.vocab_size)
+    V, list_mask, ctx_class, counts, special_ids, tok_sha, vocab_fp32 = build_from_tokenizer_json(args.tokenizer_dir, args.vocab_size)
     hdr = struct.pack(
         "<4sIIIIIII",
-        b"KOFT", 1, V, 0,
+        b"KOFT", 1, V, vocab_fp32,
         counts["uncond"], counts["kor"], counts["glue"], counts["eng"],
     )
     payload = hdr + list_mask + ctx_class
@@ -321,6 +330,7 @@ def main():
     meta = {
         "format": "KOFT-v1",
         "vocab_size": V,
+        "vocab_fp32": f"0x{vocab_fp32:08x}",
         "bytes": len(payload),
         "counts": counts,
         "special_ids": special_ids,
@@ -328,7 +338,7 @@ def main():
         "tokenizer_sha256": tok_sha,
     }
     args.output.with_suffix(args.output.suffix + ".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-    print(f"wrote {args.output} ({len(payload)} bytes, V={V}): {counts}, specials={special_ids}")
+    print(f"wrote {args.output} ({len(payload)} bytes, V={V}, fp=0x{vocab_fp32:08x}): {counts}, specials={special_ids}")
 
 
 if __name__ == "__main__":

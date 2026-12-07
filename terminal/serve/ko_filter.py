@@ -109,10 +109,20 @@ def shift_text(value: float) -> str:
     return "inf" if math.isinf(value) else repr(float(value))
 
 
+def _batch_slots_on(engine) -> bool:
+    """True when the engine serves requests across --parallel / --batch slots (where slot rows cannot run ko_filter)."""
+    replicas = getattr(engine, "replicas", None)
+    if replicas:
+        return any(_batch_slots_on(r) for r in replicas)
+    info = getattr(engine, "info", None) or {}
+    return int(getattr(engine, "batch", 0) or 0) > 1 or int(info.get("batch") or 0) > 1
+
+
 def resolve(req: dict, engine, messages, response_format=None) -> dict | None:
     """What this request sends the engine, in req[KEY] (removed when nothing): {"mode": ...} and, with the filter on, the
-    prompt's flags and the request's own shifts.  ValueError when the request turns the filter on and the engine has no table.
-    A JSON response_format turns the engine's default filter off unless the request names the filter itself."""
+    prompt's flags and the request's own shifts.  ValueError when the request turns the filter on and the engine has no table
+    or runs --parallel batch slots.  A JSON response_format turns the engine's default filter off unless the request names
+    the filter itself."""
     mode, delta, para = requested(req)
     req.pop(KEY, None)
     info = getattr(engine, "info", None) or {}
@@ -125,6 +135,8 @@ def resolve(req: dict, engine, messages, response_format=None) -> dict | None:
     if mode is None and json_format(response_format):
         mode = "off"
     effective = default if mode is None else mode
+    if effective != "off" and _batch_slots_on(engine):
+        raise ValueError('ko_filter: not supported with "parallel" (batch slots); run without "--parallel" or set ko_filter="off"')
     if effective == "off":
         if default == "off":
             return None

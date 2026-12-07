@@ -1172,6 +1172,18 @@ bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
     return false;
 }
 
+bool Dflash2Drafter::set_ko_filter_table(const uint8_t*, int, std::string& err) {
+    err = "dflash2: ko_filter is not on Metal";
+    return false;
+}
+
+bool Dflash2Drafter::upload_ko_filter_table(const uint8_t*, int, std::string& err) {
+    err = "dflash2: ko_filter is not on Metal";
+    return false;
+}
+
+void Dflash2Drafter::set_ko_shifts4(const float*) {}
+
 }  // namespace strata::core
 
 namespace strata::metal_engine {

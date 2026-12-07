@@ -57,6 +57,7 @@ inline const char* ko_filter_mode_name(KoFilterMode m) {
 
 struct KoFilterTable {
     int32_t vocab_size = 0;
+    uint32_t vocab_fp32 = 0;   // optional ID-order FNV-1a 32-bit tokenizer fingerprint (header offset 12; 0 = unchecked)
     uint32_t uncond_count = 0;
     uint32_t kor_count = 0;
     uint32_t glue_count = 0;
@@ -68,6 +69,7 @@ struct KoFilterTable {
 
     void clear() {
         vocab_size = 0;
+        vocab_fp32 = 0;
         uncond_count = kor_count = glue_count = eng_count = 0;
         list_mask.clear();
         ctx_class.clear();
@@ -101,6 +103,7 @@ struct KoFilterTable {
             err = "ko_filter: vocab mismatch (table=" + std::to_string(file_vocab) + ", model=" + std::to_string(expected_vocab) + ")";
             return false;
         }
+        vocab_fp32 = rd32(12);
         uncond_count = rd32(16);
         kor_count = rd32(20);
         glue_count = rd32(24);
@@ -177,7 +180,7 @@ struct KoFilterState {
     void feed(int32_t t) {
         if (!enabled()) return;
 
-        // Track <tool_call>...</tool_call> protection span first
+        // Track <tool_call>...</tool_call> protection span only when both delimiters are known
         if (in_tool_call) {
             if (tool_end >= 0 && t == tool_end) {
                 in_tool_call = false;
@@ -186,7 +189,7 @@ struct KoFilterState {
             }
             return;
         }
-        if (!in_think && tool_start >= 0 && t == tool_start) {
+        if (!in_think && tool_start >= 0 && tool_end >= 0 && t == tool_start) {
             in_tool_call = true;
             kor = kor_eng = para_eng = para_kor = false;
             depth = 0;
@@ -326,6 +329,82 @@ inline void ko_infer_prompt_flags(const KoFilterTable& tab, const int32_t* ids, 
     }
     out_kor_prompt = has_kor;
     out_foreign_start = (!has_kor && has_cjk_or_kana);
+}
+
+// Header-only GGUF v3 vocabulary inspector (works in both loop and non-loop builds):
+// looks up `texts` in `tokenizer.ggml.tokens` and computes the ID-order FNV-1a 32-bit fingerprint
+// matching tools/build_ko_filter_table.py (each token's UTF-8 bytes followed by a 0x00 separator; 0 mapped to 1).
+inline bool ko_gguf_inspect_vocab(const std::string& gguf_path, const std::vector<std::string>& texts,
+                                  std::vector<int32_t>& ids, int64_t& n_vocab, uint32_t& vocab_fp32, std::string& err) {
+    ids.assign(texts.size(), -1);
+    n_vocab = 0;
+    vocab_fp32 = 0;
+    std::ifstream f(gguf_path, std::ios::binary);
+    if (!f) { err = "cannot open " + gguf_path; return false; }
+    auto rd = [&](void* dst, size_t n) { f.read(static_cast<char*>(dst), (std::streamsize) n); return (bool) f; };
+    auto u32 = [&](uint32_t& v) { return rd(&v, 4); };
+    auto u64 = [&](uint64_t& v) { return rd(&v, 8); };
+    auto skip = [&](uint64_t n) { f.seekg((std::streamoff) n, std::ios::cur); return (bool) f; };
+    constexpr uint64_t kMaxStr = 1ull << 30;
+    static constexpr int kScalar[13] = {1, 1, 2, 2, 4, 4, 4, 1, -1, -1, 8, 8, 8};
+    auto skip_value = [&](uint32_t type, auto& self, int depth) -> bool {
+        if (type < 13 && kScalar[type] > 0) return skip((uint64_t) kScalar[type]);
+        if (type == 8) {
+            uint64_t n = 0;
+            return u64(n) && n <= kMaxStr && skip(n);
+        }
+        if (type == 9 && depth < 2) {
+            uint32_t et = 0;
+            uint64_t cnt = 0;
+            if (!u32(et) || !u64(cnt) || cnt > (1ull << 26)) return false;
+            if (et < 13 && kScalar[et] > 0) return skip(cnt * (uint64_t) kScalar[et]);
+            for (uint64_t i = 0; i < cnt; ++i)
+                if (!self(et, self, depth + 1)) return false;
+            return true;
+        }
+        return false;
+    };
+    uint32_t magic = 0, version = 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (!u32(magic) || magic != 0x46554747u || !u32(version) || version != 3 || !u64(n_tensors) || !u64(n_kv)) {
+        err = gguf_path + " is not a GGUF v3 file";
+        return false;
+    }
+    std::string key, s;
+    for (uint64_t k = 0; k < n_kv; ++k) {
+        uint64_t kl = 0;
+        uint32_t type = 0;
+        if (!u64(kl) || kl > 65536) break;
+        key.resize((size_t) kl);
+        if (!rd(key.data(), (size_t) kl) || !u32(type)) break;
+        if (key != "tokenizer.ggml.tokens") {
+            if (!skip_value(type, skip_value, 0)) break;
+            continue;
+        }
+        uint32_t et = 0;
+        uint64_t cnt = 0;
+        if (type != 9 || !u32(et) || et != 8 || !u64(cnt) || cnt == 0 || cnt > (1ull << 26)) {
+            err = "tokenizer.ggml.tokens in " + gguf_path + " is not a list of strings";
+            return false;
+        }
+        uint32_t h = 2166136261u;
+        auto mix_byte = [&](uint8_t b) { h ^= b; h *= 16777619u; };
+        for (uint64_t i = 0; i < cnt; ++i) {
+            uint64_t n = 0;
+            if (!u64(n) || n > kMaxStr) { err = "truncated token list in " + gguf_path; return false; }
+            s.resize((size_t) n);
+            if (n > 0 && !rd(s.data(), (size_t) n)) { err = "truncated token list in " + gguf_path; return false; }
+            for (unsigned char c : s) mix_byte(c);
+            mix_byte(0u);
+            for (size_t j = 0; j < texts.size(); ++j)
+                if (ids[j] < 0 && s == texts[j]) ids[j] = (int32_t) i;
+        }
+        n_vocab = (int64_t) cnt;
+        vocab_fp32 = h ? h : 1u;
+        return true;
+    }
+    err = "no tokenizer.ggml.tokens in " + gguf_path;
+    return false;
 }
 
 } // namespace strata::core
