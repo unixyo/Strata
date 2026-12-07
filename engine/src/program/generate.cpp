@@ -3817,15 +3817,13 @@ LoopRequest loop_request_defaults() {
 // They are called on every window the request runs, before its first one and again when think-only drops to T = 1.
 template <class Verifier>
 void loop_hook_verifier(Verifier& ver, const LoopRequest& lr, bool in_thinking) {
-    (void) ver;
-    (void) lr;
-    (void) in_thinking;
+    ver.select_loop_bypass(!lr.looped());
+    ver.set_loop_cd(lr.cd_omega, lr.cd_thinking, in_thinking);
 }
 template <class Prefill>
 void loop_hook_prefill(Prefill& sp, const LoopRequest& lr, bool in_thinking) {
-    (void) sp;
-    (void) lr;
-    (void) in_thinking;
+    sp.select_loop_bypass(!lr.looped());
+    sp.set_loop_cd(lr.cd_omega, lr.cd_thinking, in_thinking);
 }
 
 // --loop-think-only: a looped window emits up to and including its first </think> (outv[from .. a] are the tokens it
