@@ -27,6 +27,9 @@ struct SamplerParams {
     bool greedy = false;
     const float* logit_bias = nullptr; // optional device array [n_vocab], added BEFORE penalties/filters; -inf bans
     bool gumbel = false;         // STRATA_SPEC_GUMBEL=1: Gumbel-max pick keyed by (seed, counter, token id) - see sampler.cu
+    const uint8_t* ko_list_mask = nullptr; // optional device [ko_vocab]: bit0=uncond, bit1=kor, bit2=glue, bit3=eng
+    const float* ko_row_shifts = nullptr;  // optional device [n_tokens * 4] floats: per-row shifts [uncond, kor, glue, eng]
+    int ko_vocab = 0;                      // valid entries in ko_list_mask
 };
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.

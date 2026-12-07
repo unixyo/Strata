@@ -1506,7 +1506,9 @@ __global__ void q4_tile_kernel(const uint8_t* __restrict__ blocks, uint8_t* __re
 constexpr int TK_CHUNK_MAX = 4096;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 
-__global__ void topk_part_kernel(const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) {
+__global__ void topk_part_kernel(const float* __restrict__ logits, int n, const int32_t* __restrict__ idx_map,
+                                 const uint8_t* __restrict__ ko_list_mask, const float* __restrict__ ko_shifts4, int ko_vocab,
+                                 float* __restrict__ cval, int32_t* __restrict__ cidx) {
     __shared__ float vals[TK_CHUNK_MAX];
     __shared__ float wv[8];
     __shared__ int wi[8];
@@ -1514,7 +1516,37 @@ __global__ void topk_part_kernel(const float* __restrict__ logits, int n, float*
     const int row = blockIdx.x, blk = blockIdx.y, tid = threadIdx.x;
     const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
     const int c0 = blk * cs, c1 = min(c0 + cs, n);
-    for (int i = tid; i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits[(size_t) row * n + c0 + i] : -INFINITY;
+    float ks0 = 0.0f, ks1 = 0.0f, ks2 = 0.0f, ks3 = 0.0f;
+    const bool use_ko = (ko_list_mask != nullptr && ko_shifts4 != nullptr && ko_vocab > 0);
+    if (use_ko) {
+        ks0 = ko_shifts4[0];
+        ks1 = ko_shifts4[1];
+        ks2 = ko_shifts4[2];
+        ks3 = ko_shifts4[3];
+    }
+    const bool any_ko = use_ko && (ks0 > 0.0f || ks1 > 0.0f || ks2 > 0.0f || ks3 > 0.0f);
+    for (int i = tid; i < cs; i += 256) {
+        if (c0 + i < c1) {
+            float v = logits[(size_t) row * n + c0 + i];
+            if (any_ko) {
+                const int orig_id = idx_map ? idx_map[c0 + i] : (c0 + i);
+                if (orig_id >= 0 && orig_id < ko_vocab) {
+                    const uint8_t lm = ko_list_mask[orig_id];
+                    if (lm != 0u) {
+                        float pen = 0.0f;
+                        if (lm & 1u) pen = fmaxf(pen, ks0);
+                        if (lm & 2u) pen = fmaxf(pen, ks1);
+                        if (lm & 4u) pen = fmaxf(pen, ks2);
+                        if (lm & 8u) pen = fmaxf(pen, ks3);
+                        if (pen > 0.0f) v = isinf(pen) ? -INFINITY : (v - pen);
+                    }
+                }
+            }
+            vals[i] = v;
+        } else {
+            vals[i] = -INFINITY;
+        }
+    }
     __syncthreads();
     for (int k = 0; k < kDf2TopK; ++k) {
         float bv = -INFINITY;
@@ -1982,11 +2014,12 @@ void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t coun
     check("q8_tile");
 }
 
-void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream,
+              const uint8_t* ko_list_mask, const float* ko_shifts4, int ko_vocab) {
     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > TK_CHUNK_MAX) throw std::invalid_argument("df2_topk: too many logits per row");
     float* cval = reinterpret_cast<float*>(scratch);
     int32_t* cidx = reinterpret_cast<int32_t*>(scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
-    topk_part_kernel<<<dim3(rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx);
+    topk_part_kernel<<<dim3(rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits, n, idx_map, ko_list_mask, ko_shifts4, ko_vocab, cval, cidx);
     check("topk_part");
     topk_merge_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
     check("topk_merge");
