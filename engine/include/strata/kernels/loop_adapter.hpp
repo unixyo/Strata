@@ -111,6 +111,7 @@ struct LoopAdapter {
                                    ///< LoRAs on the block outputs (scale 0.25), coda LoRA delta * (after </think> ? cd_omega[l] : 1)
     std::string coda_sel = "universal";  ///< "universal" | "compact" (coda_lora.<sel>.*)
     std::vector<float> coda_cd;    ///< meta.cd_omega, one per coda layer (host copy)
+    uint64_t adapter_id = 0;       ///< loop_adapter_identity of the parsed checkpoint (0: none parsed)
 
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
@@ -251,6 +252,10 @@ bool loop_adapter_check_mixers(const std::vector<LoopTensorEntry>& tensors, Loop
 /// safetensors header (dual-coda metadata, mixer tensors), the ranges validated.  `cfg.is_loaded` stays false.
 bool loop_adapter_parse_config(const LoopAdapterOptions& opt, LoopAdapter& cfg, std::string& err);
 
+/// Which checkpoint `cfg` is (never 0): its normalized path, the sizes of the file and of its sidecar, its format, mode,
+/// coda selection and core range.  Cache keys and session files of one adapter never pass for another's.
+uint64_t loop_adapter_identity(const LoopAdapter& cfg);
+
 /// One start-up line for a parsed or loaded adapter.
 std::string loop_adapter_summary(const LoopAdapter& cfg);
 
@@ -343,14 +348,15 @@ int loop_think_end_index(const int32_t* tokens, int n, int32_t think_end_id);
 /// Conversation-cache / checkpoint compatibility key for the active loop execution mode.
 /// Returns 0 when no loop adapter is loaded, 1 for stock T=1 single-pass bypass (invariant to the other knobs),
 /// and a non-zero hash >= 2 encoding `(active_passes, cd_omega, cd_thinking, think_ids, think_only)` for looped T >= 2
-/// requests (think_only off hashes exactly as before think_only existed).
+/// requests (think_only off hashes exactly as before think_only existed).  `adapter_id` (loop_adapter_identity) is mixed
+/// into the looped keys when non-zero, so two adapters' looped states never share a key.
 uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omega, bool cd_thinking, int32_t think_start_id,
-                            int32_t think_end_id, bool think_only = false);
+                            int32_t think_end_id, bool think_only = false, uint64_t adapter_id = 0);
 
 inline uint64_t loop_cache_key(int active_passes, float cd_omega, bool cd_thinking, bool think_only = false) {
     const LoopAdapter& la = loop_adapter();
     return loop_cache_key_for(la.loaded(), active_passes, cd_omega, cd_thinking, la.think_start_id, la.think_end_id,
-                              think_only);
+                              think_only, la.adapter_id);
 }
 
 }  // namespace strata::kernels

@@ -4485,8 +4485,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
     const auto& la_pf = strata::kernels::loop_adapter();
     const bool loop_on = la_pf.loaded() && !loop_bypass_;
-    const float eff_cd_omega = loop_on ? (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega) : 0.0f;
-    const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking;
+    // dual coda: the per-token vector is its coda's sticky after-</think> flag, not a request's LoopCD weight
+    const float eff_cd_omega =
+        !loop_on ? 0.0f : la_pf.dual_coda ? la_pf.cd_omega : (loop_req_set_ ? loop_cd_omega_ : la_pf.cd_omega);
+    const bool eff_cd_thinking = la_pf.dual_coda ? la_pf.cd_thinking : (loop_req_set_ ? loop_cd_thinking_ : la_pf.cd_thinking);
     std::vector<float> cd_omega_host;
     if (eff_cd_omega != 0.0f && cyc_cd_omega_ == nullptr) {
         cd_omega_host.resize((size_t) n, 0.0f);
@@ -10091,8 +10093,9 @@ bool Prefill::run_cyclic(const int64_t* tokens, int64_t n, int64_t pos0, std::st
     const int S = (int) cy.paths.size();
     if (cy.visits.empty() || S < 2 || cy.paths[0] != this) { err = "prefill: the cyclic layer split has no itinerary"; return false; }
     const auto& la_cy = strata::kernels::loop_adapter();
-    const float eff_cd_omega = la_cy.loaded() ? (loop_req_set_ ? loop_cd_omega_ : la_cy.cd_omega) : 0.0f;
-    const bool eff_cd_thinking = loop_req_set_ ? loop_cd_thinking_ : la_cy.cd_thinking;
+    const float eff_cd_omega =
+        !la_cy.loaded() ? 0.0f : la_cy.dual_coda ? la_cy.cd_omega : (loop_req_set_ ? loop_cd_omega_ : la_cy.cd_omega);
+    const bool eff_cd_thinking = la_cy.dual_coda ? la_cy.cd_thinking : (loop_req_set_ ? loop_cd_thinking_ : la_cy.cd_thinking);
     std::vector<float> cd_omega_all;
     if (eff_cd_omega != 0.0f) {
         cd_omega_all.resize((size_t) n, 0.0f);
@@ -10291,7 +10294,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
 #ifdef STRATA_WITH_LOOP
-    if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
+    if (hand_in_ == nullptr && impl_ && !(strata::kernels::loop_adapter().loaded() && !loop_bypass_) &&
 #else
     if (hand_in_ == nullptr && impl_ &&
 #endif

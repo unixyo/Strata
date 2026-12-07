@@ -14436,6 +14436,7 @@ int main(int argc, char** argv) {
                     c.switches.push_back({"loop_passes", lad.num_passes});
                     c.switches.push_back({"loop_core_start", lad.core_start});
                     c.switches.push_back({"loop_core_end", lad.core_end});
+                    c.switches.push_back({"loop_adapter_id", (int64_t) lad.adapter_id});
                 }
 #endif
                 config_fp = strata::core::session_config_fingerprint(c);

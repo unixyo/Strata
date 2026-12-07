@@ -647,6 +647,58 @@ void test_dual_coda() {
     CHECK(c.dual_coda && c.coda_sel == "compact" && c.has_mixer.empty() && c.think_end_id == TE);
 }
 
+// A restart with another adapter (or another dual-coda selection) on the same base must not take the last one's states.
+void test_adapter_identity_keys() {
+    std::string err;
+    const fs::path dir = tmp_dir() / "identity";
+    fs::create_directories(dir);
+    const std::vector<std::string> sol_tensors = {"mixer.15.norm.weight", "mixer.19.norm.weight", "mixer.23.norm.weight",
+                                                  "mixer.27.norm.weight", "pass.1.mixer.15.gamma",
+                                                  "workspace_entry.norm_s.weight"};
+    const fs::path sol = dir / "sol62_v1.safetensors";
+    write_safetensors(sol, sol_tensors);
+    write_text(dir / "sol62_v1.json", kSol62Sidecar);
+    const fs::path ale = dir / "alesha_v3.safetensors";
+    write_safetensors(ale, workspace_tensors({3, 7, 11, 15}), {{"format", "alesha-v3"}});
+    write_text(dir / "alesha_v3.json", kAleshaSidecar);
+    const fs::path dual = dir / "dual.safetensors";
+    std::vector<std::string> dual_tensors;
+    for (int l = 12; l < 28; ++l) dual_tensors.push_back("mixers." + std::to_string(l) + ".norm.weight");
+    write_safetensors(dual, dual_tensors, {{"format", kLoopFormatDualCoda}, {"core_layers", "12..27"}, {"coda_layers", "28..35"}});
+
+    LoopAdapter s, s_again, a, du, dc;
+    CHECK(loop_adapter_parse_config(options_for(sol), s, err));
+    CHECK(loop_adapter_parse_config(options_for(sol), s_again, err));
+    CHECK(loop_adapter_parse_config(options_for(ale), a, err));
+    LoopAdapterOptions ou = options_for(dual);
+    ou.coda_sel = "universal";
+    CHECK(loop_adapter_parse_config(ou, du, err));
+    LoopAdapterOptions oc = options_for(dual);
+    oc.coda_sel = "compact";
+    CHECK(loop_adapter_parse_config(oc, dc, err));
+
+    // the same looped mode (T=2, no LoopCD, no think-only): only the adapter differs
+    auto key = [](const LoopAdapter& la) { return loop_cache_key_for(true, 2, 0.0f, false, TS, TE, false, la.adapter_id); };
+    CHECK(s.adapter_id != 0 && a.adapter_id != 0 && du.adapter_id != 0 && dc.adapter_id != 0);
+    CHECK(key(s) == key(s_again));   // the same file read twice is the same adapter
+    CHECK(key(s) != key(a));         // Sol62-v1 vs alesha_v3
+    CHECK(key(du) != key(dc));       // dual coda universal vs compact
+    CHECK(key(s) != key(du) && key(a) != key(du));
+    CHECK(key(s) != loop_cache_key_for(true, 2, 0.0f, false, TS, TE));   // a key with no adapter named
+
+    // alesha_v3 copied over Sol62-v1's path (file and sidecar): a new adapter at the old name
+    write_safetensors(sol, workspace_tensors({3, 7, 11, 15}), {{"format", "alesha-v3"}});
+    write_text(dir / "sol62_v1.json", kAleshaSidecar);
+    LoopAdapter swapped;
+    CHECK(loop_adapter_parse_config(options_for(sol), swapped, err));
+    CHECK(key(swapped) != key(s));
+
+    // the stock bypass and an unloaded adapter keep their fixed keys whatever the adapter
+    CHECK(loop_cache_key_for(true, 1, 0.0f, false, TS, TE, false, s.adapter_id) == 1);
+    CHECK(loop_cache_key_for(true, 1, 0.0f, false, TS, TE, false, a.adapter_id) == 1);
+    CHECK(loop_cache_key_for(false, 2, 0.0f, false, TS, TE, false, s.adapter_id) == 0);
+}
+
 void put_str(std::string& b, const std::string& s) {
     const uint64_t n = s.size();
     b.append(reinterpret_cast<const char*>(&n), 8);
@@ -867,6 +919,7 @@ int main() {
     test_sidecars_inline();
     test_parse_config_files();
     test_dual_coda();
+    test_adapter_identity_keys();
     test_gguf_token_ids();
     test_real_checkpoints();
     test_cache_and_spill_isolation();

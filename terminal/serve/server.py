@@ -6977,6 +6977,12 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
+                        info = getattr(self.engine, "info", None) or {}
+                        lto = (sampling or {}).get("loop_think_only")
+                        if (int(info.get("loop_passes") or 0) >= 2
+                                and (lto if isinstance(lto, bool) else info.get("loop_think_only") == 1)):
+                            # loop_think_only: the prompt now holds the closing </think>, so the passes after it answer at T = 1
+                            sampling = {**(sampling or {}), "loop_passes": 1}
                         prompt = prompt + seg + extra
                     if cancel.is_set():
                         finish = "cancel"

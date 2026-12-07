@@ -259,6 +259,7 @@ public:
 
     /// Switch between the loaded looped graph bank (`bypass == false`) and the lazily-captured stock T=1 single-pass
     /// bypass graph bank (`bypass == true`).  Settles any pending async commit before swapping, and propagates down `next_`.
+    /// When the commit cannot be settled nothing is swapped and the next run() fails with that error.
     void select_loop_bypass(bool bypass);
 
     /// Configure per-request LoopCD-Hidden parameters (`cd_omega`, `<think>`-span gating, and initial `in_thinking`
@@ -768,6 +769,17 @@ private:
     bool loop_cd_in_thinking_ = false;
     float* h_cd_omega_ = nullptr;
     float* m_cd_omega_ = nullptr;
+    // init's per-slot scratch (qkv_L_, h_L_, gate_L_, beta_L_ / idx_raw_L_, tail_snap_): GDN and QSA ordinals it holds
+    uint64_t loop_gdn_cap_ = 0, loop_qsa_cap_ = 0;
+    // the steps each graph bank was captured with (-1: none yet): the looped / stock bank, the bypass bank, each cyclic visit
+    int64_t rec_steps_loop_ = -1, rec_steps_bypass_ = -1;
+    std::vector<int64_t> rec_steps_cyc_;
+    int64_t& rec_steps(bool cyc_visit);
+    /// A schedule against what init carved: every state ordinal inside the session's rows and the per-slot scratch, and
+    /// (set_pcie_balance) no more steps than the stamp words hold.
+    bool loop_plan_fits(const std::vector<strata::kernels::LoopStep>& plan, const char* what, std::string& err) const;
+    // select_loop_bypass could not settle the pending commit, so the bank was not swapped: the next window fails with it
+    std::string loop_select_err_;
 #endif
     int sel_long_ = 0;
     int gvar_ = 0;

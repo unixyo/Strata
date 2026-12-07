@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <utility>
@@ -539,7 +540,38 @@ bool loop_adapter_parse_config(const LoopAdapterOptions& opt, LoopAdapter& cfg, 
         return false;
     }
     cfg.coda_lora_layers = std::max(0, std::min(cfg.coda_lora_layers, (int) (opt.n_layers - cfg.core_end)));
-    return loop_adapter_check_mixers(tensors, cfg, err);
+    if (!loop_adapter_check_mixers(tensors, cfg, err)) return false;
+    cfg.adapter_id = loop_adapter_identity(cfg);
+    return true;
+}
+
+uint64_t loop_adapter_identity(const LoopAdapter& cfg) {
+    namespace fs = std::filesystem;
+    uint64_t h = 1469598103934665603ull;
+    auto bytes = [&](const std::string& s) {
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ull;
+        }
+        h ^= 0xffu;   // (a separator: "ab" + "c" never hashes as "a" + "bc")
+        h *= 1099511628211ull;
+    };
+    auto num = [&](int64_t v) { bytes(std::to_string(v)); };
+    std::error_code ec;
+    fs::path p = fs::weakly_canonical(fs::path(cfg.ckpt_path), ec);
+    if (ec) p = fs::path(cfg.ckpt_path).lexically_normal();
+    bytes(p.generic_string());
+    const uintmax_t size = fs::file_size(cfg.ckpt_path, ec);
+    num(ec ? -1 : (int64_t) size);
+    const std::string side = loop_sidecar_path(cfg.ckpt_path);
+    const uintmax_t side_size = side.empty() ? 0 : fs::file_size(side, ec);
+    num(side.empty() || ec ? -1 : (int64_t) side_size);
+    bytes(cfg.format);
+    bytes(cfg.mode);
+    bytes(cfg.dual_coda ? cfg.coda_sel : std::string());
+    num(cfg.core_start);
+    num(cfg.core_end);
+    return h == 0 ? 1 : h;
 }
 
 std::string loop_adapter_summary(const LoopAdapter& cfg) {
@@ -918,7 +950,7 @@ int loop_think_end_index(const int32_t* tokens, int n, int32_t think_end_id) {
 }
 
 uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omega, bool cd_thinking, int32_t think_start_id,
-                            int32_t think_end_id, bool think_only) {
+                            int32_t think_end_id, bool think_only, uint64_t adapter_id) {
     if (!loaded) return 0;
     if (active_passes <= 1) return 1;
     uint32_t obits = 0;
@@ -941,6 +973,10 @@ uint64_t loop_cache_key_for(bool loaded, int active_passes, float cd_omega, bool
     if (think_only) {   // the T = 1 tail starts at a committed </think>: which token that is belongs to the mode
         mix(0x594c4e4f4b4e4854ull);   // "THNKONLY"
         mix((uint64_t) (uint32_t) think_end_id);
+    }
+    if (adapter_id != 0) {   // which checkpoint: two adapters' looped states never share a key
+        mix(0x52455450414441ull);   // "ADAPTER"
+        mix(adapter_id);
     }
     return h < 2 ? h + 2 : h;
 }

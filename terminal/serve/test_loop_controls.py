@@ -21,6 +21,7 @@ from serve.server import (
     sampling_defaults_from_config,
     serve,
 )
+from serve.test_thinking_hold import ThinkTokenizer, WindowEngine
 from strata_control import user_args
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -335,6 +336,55 @@ class LoopHttpIntegration(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertNotIn("loop_passes", self.engine.seen_sampling[-1])
+
+
+class LoopThinkOnlyAfterWrapUp(unittest.TestCase):
+    """The thinking budget's wrap-up puts </think> into the next pass's prompt: under loop_think_only that pass is the
+    answer and must run at T = 1, not at the loaded looped depth."""
+
+    def passes(self, engine_info, **extra):
+        tok = ThinkTokenizer()
+        engine = WindowEngine(tok)
+        engine.info = engine_info
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        body = {"model": "m", "messages": [{"role": "user", "content": "2+2?"}], "max_tokens": 400,
+                "reasoning_budget_tokens": 20, **extra}
+        c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=30)
+        try:
+            with mock.patch("builtins.print"):
+                c.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(),
+                          headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                out = json.loads(r.read() or b"{}")
+        finally:
+            c.close()
+        self.assertEqual(r.status, 200, out)
+        self.assertEqual(out["choices"][0]["message"]["content"], WindowEngine.ANSWER)
+        sent = [dict(s or {}) for s in engine.sampling_objects]
+        self.assertEqual(len(sent), 2, "the budget should end the first pass and a wrap-up pass should answer")
+        return sent
+
+    def test_think_only_request_answers_at_t1_after_the_wrap_up(self):
+        first, after = self.passes({"loop_passes": 2}, loop_think_only=True)
+        self.assertNotIn("loop_passes", first)          # the thinking runs at the loaded depth
+        self.assertEqual(after.get("loop_passes"), 1)   # the answer after the forced </think> does not
+        self.assertIs(after.get("loop_think_only"), True)
+
+    def test_engine_default_think_only_answers_at_t1_after_the_wrap_up(self):
+        first, after = self.passes({"loop_passes": 2, "loop_think_only": 1})
+        self.assertNotIn("loop_passes", first)
+        self.assertEqual(after.get("loop_passes"), 1)
+
+    def test_without_think_only_the_answer_keeps_the_looped_depth(self):
+        for info, extra in (({"loop_passes": 2}, {"loop_think_only": False}),
+                            ({"loop_passes": 2, "loop_think_only": 1}, {"loop_think_only": False}),
+                            ({"loop_passes": 2}, {})):
+            with self.subTest(info=info, extra=extra):
+                _, after = self.passes(info, **extra)
+                self.assertNotIn("loop_passes", after)
 
 
 if __name__ == "__main__":
